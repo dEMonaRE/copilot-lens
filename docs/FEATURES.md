@@ -28,29 +28,15 @@ The `**` enables recursive directory walking. Glob is matched on the **filename*
 3. Use whichever was modified more recently
 4. Auto-pick the matching parser (JSON for VSCode, plain text for IntelliJ)
 
-## 3. Incremental State Tracking
+## 3. Parse Cache
 
-State files in `~/.copilot-lens/`:
+`~/.copilot-lens/cache.json` holds the parsed requests of each log and chat session file, keyed by path, size, and modification time.
 
-| File | Purpose |
-|------|---------|
-| `state.json` | Per-file byte offset, modification time, request count |
-| `cache.json` | Full list of previously parsed requests |
+1. Unchanged files are served from the cache
+2. New or changed files are parsed again in full
+3. `cache.enabled=false` always parses everything
 
-**Behavior:**
-
-1. **First scan** of a log file: full parse, all requests cached
-2. **Subsequent scans**: only bytes after `state.json`'s recorded offset
-3. **File rotated** (size decreased): full re-parse from offset 0
-4. **Cache disabled** (`cache.enabled=false` in config): always full parse
-
-**Performance:**
-
-| Log size | First run | Subsequent (no new data) | Subsequent (1KB delta) |
-|----------|-----------|--------------------------|------------------------|
-| 1 MB | ~1 s | <50 ms | ~80 ms |
-| 100 MB | ~5-10 s | <50 ms | ~100 ms |
-| 1 GB | ~50 s | <50 ms | ~150 ms |
+Copilot CLI sessions are not cached. The first run parses all chat sessions and can take around 30 s with several hundred MB of history; later runs take a few seconds.
 
 ## 4. Output Formats
 
@@ -66,6 +52,7 @@ State files in `~/.copilot-lens/`:
 - Self-contained (no external CSS/JS)
 - Dark mode via `prefers-color-scheme`
 - Mobile-responsive grid
+- Inline SVG charts with legends (stacked daily bars, donuts)
 - Open in any browser
 
 ### JSON (`copilot-lens export json`)
@@ -102,7 +89,7 @@ State files in `~/.copilot-lens/`:
 
 - One file per day; running the command again on the same day overwrites the file
 - Atomic write: tmp file → rename, so partial writes never replace an existing snapshot
-- Snapshot is filtered to that day's requests from the incremental cache — each daily snapshot is self-contained and additive across runs
+- Snapshot is filtered to that day's requests from all loaded data — each daily snapshot is self-contained and additive across runs
 - `ide` is `"vscode"`, `"idea"`, or `"mixed"` depending on which IDEs contributed that day
 
 **Suggested cadence:** run after each coding session, or once at the end of the workday. A simple Windows Task Scheduler or cron entry can automate it.
@@ -124,7 +111,7 @@ Weekly Trend (last 8 of 47 snapshots)
   2026-W34  ##################################################  152 req   82,991 tok
 ```
 
-The HTML report (`copilot-lens report`) automatically embeds the daily trend section when one or more snapshots exist; if none exist yet, a hint to run `snapshot` is shown in its place.
+The HTML report (`copilot-lens report`) computes its own daily trend from the logs and does not use snapshots.
 
 ## 8. Shell Wrappers
 
@@ -149,9 +136,10 @@ Fallback consulted only when no project config exists in the working directory. 
 ```properties
 log.vscode=...    # VSCode log glob
 log.idea=...      # IntelliJ log glob
-state.dir=...     # Where to keep state/cache
-state.enabled=true
+state.dir=...     # Where to keep the parse cache
 cache.enabled=true
+cli.enabled=true
+chatsession.enabled=true
 ```
 
 ### User-Level (`~/.copilot-lens/config.properties`)
@@ -164,7 +152,7 @@ Fallback when project config doesn't define a key.
 COPILOT_LENS_LOG_VSCODE
 COPILOT_LENS_LOG_IDEA
 COPILOT_LENS_STATE_DIR
-COPILOT_LENS_STATE_ENABLED
+COPILOT_LENS_CHATSESSION_ENABLED
 COPILOT_LENS_CACHE_ENABLED
 ```
 
@@ -195,9 +183,9 @@ COPILOT_LENS_CACHE_ENABLED
 
 - **No HTTPS proxy mode**: cannot intercept actual API calls (would need self-signed CA). Works with IDE's own logs only.
 - **Token count is approximate**: server-side BPE may differ slightly from jtokkit's count.
-- **Single-file parsing**: doesn't merge multiple log files into one timeline.
+- **VS Code chat input is a lower bound**: VS Code stores the prompt size of the last call of a turn only.
 - **No time zone awareness**: uses local system timezone for all timestamps.
-- **JSON parser is hand-rolled regex**: only works for our own cache file format.
+
 
 ## 12. Known Issues & Architecture
 
@@ -230,36 +218,17 @@ This has direct consequences for what `copilot-lens` can extract:
 - **No `prompt_tokens` / `completion_tokens`**: Copilot Chat extension does not log them at any level seen so far.
 - **Model + provider + latency** are the only per-request metrics available.
 
-#### copilot-lens tahmin stratejisi (yeni format)
+#### copilot-lens davranışı
 
-Yeni VSCode log formatında token sayıları loga düşmediği için
-`copilot-lens` üç katmanlı bir tahmin stratejisi kullanır:
-
-| Kaynak | Token sayımı | Doğruluk | `TokenSource` |
-|---|---|---|---|
-| Log satırındaki body (look-ahead, 64 satır ileri + 32 satır geri) | BPE (jtokkit, model-aware) | **Birebir** (server ile aynı BPE) | `ESTIMATED` |
-| Body bulunamadı, summary/URL metni var | Karakter tabanlı heuristic (code/prose sniffer'lı) | ±10-20% sapma | `ESTIMATED_HEURISTIC` |
-| Hiçbir metin yok (eski Format 2 davranışı) | Sıfır | — | `NONE` |
-
-#### Otomatik encoding seçimi
-
-Model adından BPE ailesi otomatik seçilir (`TokenCounter.forModel`):
-
-| Model ailesi | BPE encoding | Tipik örnekler |
+| Kaynak | Token sayımı | `TokenSource` |
 |---|---|---|
-| gpt-4o, gpt-4.1, o1, o3, o200k | `o200k_base` | `gpt-4o-mini-2024-07-18`, `gpt-41-copilot`, `o1-preview` |
-| gpt-4, gpt-3.5, Claude (proxy), bilinmeyen | `cl100k_base` | `gpt-4`, `gpt-3.5-turbo`, `unknown-model-xyz` |
+| Log'daki usage satırı, CLI session-state, VS Code chat session | Copilot'un raporladığı değer | `REPORTED` |
+| Birden fazla çağrılık VS Code chat turn'ü | Turn toplamı son kayıtta; max output hesabına girmez | `TURN_TOTAL` |
+| Log satırındaki body (look-ahead) | BPE (jtokkit, model'e göre `o200k_base` / `cl100k_base`) | `ESTIMATED` |
+| Token bilgisi yok | Tahmin yapılmaz, toplamlara girmez | `NONE` |
 
-Bilinmeyen modeller için `cl100k_base` güvenli varsayılan olarak kullanılır
-(Copilot proxy'si geriye dönük uyumluluk için bunu kullanır).
-
-#### Output token limitation
-
-- **Output token her zaman 0** olarak raporlanır. Yeni VSCode log formatında
-  response body'si hiç loglanmaz; server tarafında kalır.
-- Raporlarda `(response not logged)` rozeti ile bu durum açıkça işaretlenir
-  (kullanıcıyı "bug" sanısından kurtarır).
-- Bu bir bug değil, log formatının temel kısıtıdır.
+IDE logunda response body'si bulunmadığı için output token değerleri
+chat session ve CLI verisinden gelir.
 
 ### Older HTTP format (legacy)
 

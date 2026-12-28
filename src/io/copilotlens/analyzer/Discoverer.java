@@ -22,20 +22,26 @@ public class Discoverer {
 
     public record Finding(String title, String detail, double severity) {}
 
-    public List<Finding> analyze(List<CopilotRequest> requests) {
+    public List<Finding> analyze(List<CopilotRequest> all) {
         List<Finding> findings = new ArrayList<>();
+        // These heuristics look at single requests, not per-session sums.
+        List<CopilotRequest> requests = all.stream()
+                .filter(r -> r.aggregate() == null)
+                .collect(Collectors.toList());
         if (requests.isEmpty()) return findings;
 
         // 1) Largest single request
         Optional<CopilotRequest> biggest = requests.stream()
+                .filter(r -> r.inputTokens() > 0)
                 .max(Comparator.comparingInt(CopilotRequest::inputTokens));
         biggest.ifPresent(r -> findings.add(new Finding(
                 "Largest single request",
-                String.format("%s -- %,d input tokens (session max). " +
-                              "Consider narrowing the context.", r.timestamp(), r.inputTokens()),
+                String.format(Locale.ROOT, "%s -- %,d input tokens (session max). " +
+                              "Consider narrowing the context.",
+                              r.timestamp().toLocalDate(), r.inputTokens()),
                 r.inputTokens() / 1000.0)));
 
-        // 2) Most-frequent workspace file in context
+        // 2) Most-active workspace
         Map<String, Integer> workspaceFreq = requests.stream()
                 .map(CopilotRequest::workspaceHint)
                 .filter(Objects::nonNull)
@@ -43,9 +49,8 @@ public class Discoverer {
         workspaceFreq.entrySet().stream()
                 .max(Map.Entry.comparingByValue())
                 .ifPresent(e -> findings.add(new Finding(
-                        "Most-frequent context file",
-                        String.format("%s -- appeared in %d requests. " +
-                                      "File may be heavy; try closing it in your IDE.", e.getKey(), e.getValue()),
+                        "Most-active workspace",
+                        String.format(Locale.ROOT, "%s -- %,d VS Code requests.", e.getKey(), e.getValue()),
                         e.getValue() * 1.0)));
 
         // 3) Low signal/noise requests — REPLACED with latency proxy.
@@ -69,11 +74,12 @@ public class Discoverer {
         }
 
         // 4) Average input growing too large
-        double avg = requests.stream().mapToInt(CopilotRequest::inputTokens).average().orElse(0);
+        double avg = requests.stream().mapToInt(CopilotRequest::inputTokens)
+                .filter(t -> t > 0).average().orElse(0);
         if (avg > 3000) {
             findings.add(new Finding(
                     "High average prompt size",
-                    String.format("%,.0f tokens/request on average. " +
+                    String.format(Locale.ROOT, "%,.0f tokens/request on average. " +
                                   "Reduce open files in IDE; close .md files.", avg),
                     avg / 500.0));
         }

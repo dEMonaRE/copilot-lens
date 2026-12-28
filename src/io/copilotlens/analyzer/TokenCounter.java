@@ -44,10 +44,12 @@ public class TokenCounter {
     private final String modelLabel;
     private final String encodingFamily;
 
+    /** Shared and lazy: each encoding is loaded once, only when first used. */
+    private static final EncodingRegistry REGISTRY = Encodings.newLazyEncodingRegistry();
+
     /** Varsayılan: cl100k_base (Copilot'un eski gpt-4 trafiği için). */
     public TokenCounter() {
-        this(Encodings.newDefaultEncodingRegistry()
-                .getEncodingForModel(ModelType.GPT_4), "cl100k_base", "cl100k_base");
+        this(REGISTRY.getEncodingForModel(ModelType.GPT_4), "cl100k_base", "cl100k_base");
     }
 
     /**
@@ -57,7 +59,7 @@ public class TokenCounter {
      */
     @Deprecated
     public TokenCounter(ModelType modelType) {
-        this(Encodings.newDefaultEncodingRegistry().getEncodingForModel(modelType),
+        this(REGISTRY.getEncodingForModel(modelType),
                 modelType.name(),
                 inferFamilyFromModelType(modelType));
     }
@@ -91,7 +93,7 @@ public class TokenCounter {
      * düşeriz (Copilot proxy'si geriye dönük uyumluluk için bunu kullanır).
      */
     public static TokenCounter forModel(String modelName) {
-        EncodingRegistry registry = Encodings.newDefaultEncodingRegistry();
+        EncodingRegistry registry = REGISTRY;
 
         // 1) jtokkit'in kendi registry'sini dene — kesin model adları için birebir.
         if (modelName != null && !modelName.isBlank()) {

@@ -10,7 +10,7 @@ import java.nio.file.Paths;
 public class Args {
 
     public enum Command { LOG, WATCH, GAIN, DISCOVER, EXPORT, REPORT, INIT, SNAPSHOT, TREND, INSTALL, SCORE, MCP, SEARCH, COST }
-    public enum Ide { IDE_AUTO, IDE_VSCODE, IDE_INTELLIJ, IDE_CURSOR, IDE_WINDSURF }
+    public enum Ide { IDE_AUTO, IDE_VSCODE, IDE_INTELLIJ, IDE_CURSOR, IDE_WINDSURF, IDE_CLI }
 
     public Command command = Command.LOG;
     public Ide ide = Ide.IDE_AUTO;
@@ -21,6 +21,8 @@ public class Args {
     public String format;
     public String period = "daily";
     public int days = 30;
+    public boolean daysSet = false;
+    public boolean full = false;
     public String query;
     public int limit = 20;
     public java.nio.file.Path outPath;
@@ -57,6 +59,7 @@ public class Args {
                 case "--no-ansi" -> a.noAnsi = true;
                 case "--help", "-h" -> a.help = true;
                 case "--history" -> a.history = true;
+                case "--full" -> a.full = true;
                 default -> {
                     if (arg.startsWith("--ide=")) {
                         String val = arg.substring(6).toLowerCase();
@@ -65,6 +68,7 @@ public class Args {
                             case "idea", "intellij", "jetbrains" -> Ide.IDE_INTELLIJ;
                             case "cursor" -> Ide.IDE_CURSOR;
                             case "windsurf", "codeium" -> Ide.IDE_WINDSURF;
+                            case "cli" -> Ide.IDE_CLI;
                             default -> Ide.IDE_AUTO;
                         };
                     } else if (arg.startsWith("--log=")) {
@@ -74,6 +78,7 @@ public class Args {
                     } else if (arg.startsWith("--days=")) {
                         try {
                             a.days = Integer.parseInt(arg.substring(7));
+                            a.daysSet = true;
                         } catch (NumberFormatException ignored) {
                             a.days = 30;
                         }

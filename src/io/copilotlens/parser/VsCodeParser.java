@@ -23,8 +23,8 @@ import java.util.regex.Pattern;
  *      look-ahead ile JSON body bulunursa BPE ile tahmin edilir.
  *
  * Token bilgisi yeni mimaride log'a düşmediği için proxy metrikler kullanılır;
- * mümkün olduğunda look-ahead + BPE ile yerel tahmin yapılır ve
- * TokenSource.ESTIMATED olarak işaretlenir.
+ * body bulunursa BPE ile tahmin yapılır (ESTIMATED), bulunmazsa token
+ * bilinmiyor olarak kalır (NONE).
  */
 public class VsCodeParser implements LogParser {
 
@@ -141,19 +141,9 @@ public class VsCodeParser implements LogParser {
                             url, input, 0, 1, summary, null,
                             model, null, latency));
                 } else {
-                    // Body bulunamadı: heuristic fallback — URL/summary metninden
-                    // karakter tabanlı tahmin yap. Tam sıfır yerine "0" değil
-                    // "~30 tok" gibi bir gösterge değer verir.
-                    String heuristicSrc = url != null ? url : "";
-                    int heurIn = TokenCounter.estimateFromChars(heuristicSrc);
-                    if (heurIn > 0) {
-                        result.add(CopilotRequest.ofEstimatedHeuristic(ts, ideTag,
-                                url, heurIn, 0, 1, summary, null,
-                                model, null, latency));
-                    } else {
-                        result.add(CopilotRequest.proxy(ts, ideTag,
-                                url, model, null, latency, summary));
-                    }
+                    // Without a body the token count is unknown; don't invent one.
+                    result.add(CopilotRequest.proxy(ts, ideTag,
+                            url, model, null, latency, summary));
                 }
             }
 
@@ -184,21 +174,10 @@ public class VsCodeParser implements LogParser {
                     }
                 }
 
-                // ccreq success tek başına geldi (fetchCompletions'sız): summary'den
-                // heuristic ile input tahmini yap ki 0 gözükmesin.
-                String heurSrc = "ccreq success (" + model + ", " + provider + ")";
-                int heurIn = TokenCounter.estimateFromChars(heurSrc);
-                if (heurIn > 0) {
-                    result.add(CopilotRequest.ofEstimatedHeuristic(ts, ideTag,
-                            "/v1/engines/" + model + "/completions",
-                            heurIn, 0, 1, heurSrc, null,
-                            model, provider, latency));
-                } else {
-                    result.add(CopilotRequest.proxy(ts, ideTag,
-                            "/v1/engines/" + model + "/completions",
-                            model, provider, latency,
-                            "ccreq success (" + model + ", " + provider + ")"));
-                }
+                result.add(CopilotRequest.proxy(ts, ideTag,
+                        "/v1/engines/" + model + "/completions",
+                        model, provider, latency,
+                        "ccreq success (" + model + ", " + provider + ")"));
             }
         }
 

@@ -47,6 +47,11 @@ public class JsonReporter {
             sb.append("      \"model\": ").append(jsonString(r.model())).append(",\n");
             sb.append("      \"provider\": ").append(jsonString(r.provider())).append(",\n");
             sb.append("      \"latencyMs\": ").append(r.latencyMs() == null ? "null" : r.latencyMs().toString()).append(",\n");
+            if (r.aggregate() != null) {
+                sb.append("      \"requests\": ").append(r.requestCount()).append(",\n");
+                sb.append("      \"cacheReadTokens\": ").append(r.aggregate().cacheReadTokens()).append(",\n");
+                sb.append("      \"premiumRequests\": ").append(r.aggregate().premiumRequests()).append(",\n");
+            }
             sb.append("      \"tokenSource\": \"").append(r.tokenSource() == null ? "NONE" : r.tokenSource().name()).append("\"\n");
             sb.append("    }").append(i < requests.size() - 1 ? "," : "").append("\n");
         }

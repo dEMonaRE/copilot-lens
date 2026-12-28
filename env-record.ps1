@@ -28,8 +28,10 @@ $ErrorActionPreference = 'Stop'
 # --- YOLLAR BURADA ---
 # Yeni arac eklemek icin: @{ Name = 'gorunen-ad'; Dir = 'C:\tam\yol' } formatinda satir ekle.
 $Paths = @(
-    @{ Name = 'rtk';          Dir = 'D:\' },
-    @{ Name = 'copilot-lens'; Dir = 'C:\workspace\copilot-lens' }
+    @{ Name = 'rtk';          Dir = 'C:\DevTools\' },
+    @{ Name = 'copilot-lens'; Dir = $PSScriptRoot },
+    @{ Name = 'copilot';      Dir = "$env:APPDATA\npm" },
+    @{ Name = 'gh';           Dir = 'C:\DevTools\' }
 )
 
 function Add-ToUserPath {

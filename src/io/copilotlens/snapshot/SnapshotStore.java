@@ -123,8 +123,8 @@ public class SnapshotStore {
         String ide = extract(content, "ide");
         if (date == null || ide == null) return null;
         int count = parseInt(extractRaw(content, "requestCount"));
-        int in = parseInt(extractRaw(content, "totalInputTokens"));
-        int out = parseInt(extractRaw(content, "totalOutputTokens"));
+        long in = parseLong(extractRaw(content, "totalInputTokens"));
+        long out = parseLong(extractRaw(content, "totalOutputTokens"));
         return new Snapshot(date, createdAt == null ? "" : createdAt, ide, count, in, out);
     }
 
@@ -138,6 +138,11 @@ public class SnapshotStore {
         Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\":\\s*([^,\\n}]+)");
         Matcher m = p.matcher(content);
         return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static long parseLong(String s) {
+        if (s == null) return 0;
+        try { return Long.parseLong(s.trim()); } catch (NumberFormatException e) { return 0; }
     }
 
     private static int parseInt(String s) {

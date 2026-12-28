@@ -4,6 +4,7 @@ import io.copilotlens.config.CopilotLensConfig;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -19,62 +20,22 @@ public class IdeDetector {
         this.config = CopilotLensConfig.load();
     }
 
-    public Optional<Path> findVsCodeLog() {
-        String pattern = config.get("log.vscode");
-        return findLatestMatching(pattern);
-    }
-
-    public Optional<Path> findIntelliJLog() {
-        String pattern = config.get("log.idea");
-        return findLatestMatching(pattern);
-    }
-
-    public Optional<Path> findCursorLog() {
-        String pattern = config.get("log.cursor");
-        return findLatestMatching(pattern);
-    }
-
-    public Optional<Path> findWindsurfLog() {
-        String pattern = config.get("log.windsurf");
-        return findLatestMatching(pattern);
-    }
-
-    public Optional<Path> findAnyLog() {
-        Optional<Path> idea = findIntelliJLog();
-        Optional<Path> vscode = findVsCodeLog();
-        Optional<Path> cursor = findCursorLog();
-        Optional<Path> windsurf = findWindsurfLog();
-        return Stream.of(idea, vscode, cursor, windsurf)
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .max(Comparator.comparingLong(p -> p.toFile().lastModified()));
-    }
-
     /**
-     * Glob pattern'i expand edip eşleşen en yeni dosyayı bulur.
-     * ** ile iç içe klasörler desteklenir.
-     * Virgülle ayrılmış birden fazla glob kabul edilir; en yeni maç döner.
+     * All log files matching the comma-separated globs configured under
+     * {@code key} (for example {@code log.vscode}). ** matches nested folders.
      */
-    private Optional<Path> findLatestMatching(String pattern) {
-        if (pattern == null || pattern.isEmpty()) return Optional.empty();
-
-        // Allow comma-separated list of globs (e.g. old + new VSCode log paths)
-        Path[] best = { null };
-        long[] bestMtime = { -1 };
-        for (String p : pattern.split(",")) {
-            findLatestMatchingSingle(p.trim()).ifPresent(candidate -> {
-                long mtime = candidate.toFile().lastModified();
-                if (mtime > bestMtime[0]) {
-                    bestMtime[0] = mtime;
-                    best[0] = candidate;
-                }
-            });
-        }
-        return Optional.ofNullable(best[0]);
+    public List<Path> findLogs(String key) {
+        String pattern = config.get(key);
+        if (pattern == null || pattern.isEmpty()) return List.of();
+        return Arrays.stream(pattern.split(","))
+                .flatMap(p -> findMatching(p.trim()).stream())
+                .distinct()
+                .sorted()
+                .toList();
     }
 
-    private Optional<Path> findLatestMatchingSingle(String pattern) {
-        if (pattern == null || pattern.isEmpty()) return Optional.empty();
+    private List<Path> findMatching(String pattern) {
+        if (pattern.isEmpty()) return List.of();
 
         // Pattern'i base path + filename glob olarak ayır
         int globStart = pattern.indexOf("**");
@@ -107,26 +68,25 @@ public class IdeDetector {
         }
 
         if (!Files.exists(basePath)) {
-            return fallbackFor(pattern);
+            return fallbackFor(pattern).stream().toList();
         }
 
         // Convert glob to regex for filename matching
-        String regex = globToRegex(filenamePattern);
+        Pattern regex = Pattern.compile(globToRegex(filenamePattern));
 
+        // Name first: stat calls on every file of a large tree are slow on Windows.
         try (Stream<Path> stream = Files.walk(basePath)) {
             return stream
+                    .filter(p -> p.getFileName() != null
+                            && regex.matcher(p.getFileName().toString()).matches())
                     .filter(Files::isRegularFile)
-                    .filter(p -> {
-                        String name = p.getFileName().toString();
-                        return name.matches(regex);
-                    })
                     .filter(p -> {
                         try { return Files.size(p) > 0; }
                         catch (Exception e) { return false; }
                     })
-                    .max(Comparator.comparingLong(p -> p.toFile().lastModified()));
+                    .toList();
         } catch (Exception e) {
-            return Optional.empty();
+            return List.of();
         }
     }
 

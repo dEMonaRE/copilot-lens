@@ -38,9 +38,41 @@ public record CopilotRequest(
         String agent,
         String promptText,
         String responseText,
-        List<String> toolsUsed
+        List<String> toolsUsed,
+        /** Non-null when this record sums several API calls (Copilot CLI). */
+        Aggregate aggregate
 ) {
-    public enum Ide { VSCODE, INTELLIJ, CURSOR, WINDSURF }
+    public enum Ide { VSCODE, INTELLIJ, CURSOR, WINDSURF, CLI }
+
+    public CopilotRequest {
+        model = normalizeModel(model);
+    }
+
+    /** The same model is logged with and without its custom-endpoint vendor prefix. */
+    public static String normalizeModel(String model) {
+        return model != null && model.toLowerCase(java.util.Locale.ROOT).contains("allianz-coder")
+                ? "allianz-coder" : model;
+    }
+
+    /** Cache tokens are part of inputTokens, not in addition to it. */
+    public record Aggregate(int requests, long cacheReadTokens, long cacheWriteTokens,
+                            double premiumRequests, int prompts, long promptChars) {}
+
+    /** A record for one API call. */
+    public CopilotRequest(LocalDateTime timestamp, Ide ide, String endpoint,
+                          int inputTokens, int outputTokens, int messageCount,
+                          String summary, String workspaceHint, String model, String provider,
+                          Integer latencyMs, TokenSource tokenSource, String sessionId,
+                          String agent, String promptText, String responseText,
+                          List<String> toolsUsed) {
+        this(timestamp, ide, endpoint, inputTokens, outputTokens, messageCount, summary,
+                workspaceHint, model, provider, latencyMs, tokenSource, sessionId, agent,
+                promptText, responseText, toolsUsed, null);
+    }
+
+    public int requestCount() {
+        return aggregate == null ? 1 : aggregate.requests();
+    }
 
     /**
      * Token sayısının nereden geldiğini belirtir.
@@ -51,8 +83,10 @@ public record CopilotRequest(
      *    üzerinden karakter tabanlı heuristic kullanıldı (düşük güven)
      *  - NONE: token bilgisi yok (log kaynağında token yok, tahmin de
      *    yapılamadı — yeni VSCode log formatında output hep buraya düşer)
+     *  - TURN_TOTAL: VS Code chat stores one output total per turn; a call of a
+     *    multi-call turn, whose output is not a single-call value
      */
-    public enum TokenSource { REPORTED, ESTIMATED, ESTIMATED_HEURISTIC, NONE }
+    public enum TokenSource { REPORTED, ESTIMATED, ESTIMATED_HEURISTIC, NONE, TURN_TOTAL }
 
     public int totalTokens() {
         return inputTokens + outputTokens;
@@ -132,26 +166,5 @@ public record CopilotRequest(
         return new CopilotRequest(ts, ide, endpoint, 0, 0, 1,
                 summary, null, model, provider, latencyMs, TokenSource.NONE,
                 null, null, null, null, null);
-    }
-
-    /**
-     * P0 factory: VSCode chat-session turn. Token counts are unknown
-     * (the JSON-RPC body isn't logged), so tokenSource is NONE and the
-     * rich prompt/response/tool fields carry the actual content.
-     *
-     * If a {@code tokenCounter} is supplied, BPE counts are computed
-     * from the prompt text so the rest of the report (totals, top-N)
-     * stays consistent. Pass {@code null} to leave inputTokens=0.
-     */
-    public static CopilotRequest ofSession(LocalDateTime ts, Ide ide,
-                                           String sessionId, String agent,
-                                           String promptText, String responseText,
-                                           List<String> toolsUsed,
-                                           String title, String workspaceHint) {
-        return new CopilotRequest(ts, ide, "vscode/chat/session", 0, 0,
-                toolsUsed == null ? 0 : toolsUsed.size(),
-                title == null ? promptText : title,
-                workspaceHint, null, null, null, TokenSource.NONE,
-                sessionId, agent, promptText, responseText, toolsUsed);
     }
 }

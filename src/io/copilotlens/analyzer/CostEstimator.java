@@ -20,50 +20,75 @@ import java.util.TreeMap;
  * same token volume. Useful as an upper bound for "what does my Copilot
  * usage cost at raw API rates?".
  *
- * <p>Pricing defaults are hardcoded for ~10 common models (USD per
- * 1M tokens, both directions). Overrides via config:
+ * <p>Pricing defaults are hardcoded for common models (USD per 1M tokens:
+ * input, output, cached input). Long-context surcharges are ignored.
+ * Overrides via config:
  * <pre>
  *   cost.input.gpt-4o=2.50
  *   cost.output.gpt-4o=10.00
+ *   cost.cached.gpt-4o=1.25    # optional, default 10% of input
  * </pre>
- * Ponytail: hardcoded table is fine — pricing moves quarterly at most,
- * and the user's own config can pin current rates.
  */
 public class CostEstimator {
 
     /**
-     * USD per 1M tokens for common models. Lowercase keys; substring match.
-     * Source: vendor pricing pages as of 2026-09-10. Ponytail: refresh
-     * quarterly or when adding a new vendor; override via config for
-     * negotiated rates.
+     * USD per 1M tokens: {input, output, cached input}. Source: vendor pricing
+     * pages as of 2026-12-28 (OpenAI, Anthropic); older rows as of 2026-09-10.
      */
     private static final Map<String, double[]> DEFAULT_PRICES;
     static {
         Map<String, double[]> m = new LinkedHashMap<>();
-        // [inputPerMTok, outputPerMTok]
         // Zhipu AI
-        m.put("glm-4.7-flash",     new double[] { 0.00, 0.00 }); // free tier
+        m.put("glm-4.7-flash",     price(0.00, 0.00, 0.00)); // free tier
         // Amazon
-        m.put("nova-micro",        new double[] { 0.035, 0.14 });
+        m.put("nova-micro",        price(0.035, 0.14));
         // Alibaba
-        m.put("qwen-3.7-flash",    new double[] { 0.03,  0.13 });
+        m.put("qwen-3.7-flash",    price(0.03, 0.13));
         // OpenAI
-        m.put("gpt-5-nano",        new double[] { 0.05,  0.40 });
-        m.put("gpt-5-mini",        new double[] { 0.25,  2.00 });
-        m.put("gpt-5",             new double[] { 1.25, 10.00 });
+        m.put("gpt-4o",            price(2.50, 10.00, 1.25));
+        m.put("gpt-4o-mini",       price(0.15, 0.60, 0.075));
+        m.put("gpt-4.1",           price(2.00, 8.00, 0.50));
+        m.put("gpt-5-nano",        price(0.05, 0.40));
+        m.put("gpt-5-mini",        price(0.25, 2.00));
+        m.put("gpt-5",             price(1.25, 10.00));
+        m.put("gpt-5.4",           price(2.50, 15.00, 0.25));
+        m.put("gpt-5.4-mini",      price(0.75, 4.50, 0.075));
+        m.put("gpt-5.5",           price(5.00, 30.00, 0.50));
+        m.put("gpt-5.6-sol",       price(5.00, 30.00, 0.50));
+        m.put("gpt-5.6-terra",     price(2.00, 12.00, 0.20));
+        m.put("gpt-5.6-luna",      price(0.20, 1.20, 0.02));
+        m.put("gpt-6-astra",       price(10.00, 50.00, 1.00));
+        m.put("gpt-6-sol",         price(2.00, 10.00, 0.20));
+        m.put("gpt-6-luna",        price(0.10, 0.50, 0.01));
+        m.put("gpt-6.1-sol",       price(2.00, 10.00, 0.10));
+        m.put("gpt-6.1-terra",     price(1.00, 5.00, 0.05));
+        m.put("gpt-6.2-sol",       price(2.00, 10.00, 0.10));
+        m.put("gpt-6.2-astra",     price(8.00, 40.00, 0.40));
+        m.put("gpt-6.3-astra",     price(8.00, 40.00, 0.40));
         // Google
-        m.put("gemini-2.5-flash-lite", new double[] { 0.10, 0.40 });
-        m.put("gemini-3.6-flash",      new double[] { 1.50, 7.50 });
+        m.put("gemini-2.5-flash-lite", price(0.10, 0.40));
+        m.put("gemini-3.6-flash",      price(1.50, 7.50));
         // Meta
-        m.put("llama-4-scout",     new double[] { 0.17,  0.66 });
-        m.put("llama-4-maverick",  new double[] { 0.24,  0.97 });
+        m.put("llama-4-scout",     price(0.17, 0.66));
+        m.put("llama-4-maverick",  price(0.24, 0.97));
         // Anthropic
-        m.put("claude-haiku-4.5",  new double[] { 1.00,  5.00 });
-        m.put("claude-sonnet-5",   new double[] { 2.00, 10.00 });
-        m.put("claude-opus-5",     new double[] { 5.00, 25.00 });
+        m.put("claude-haiku-4.5",  price(1.00, 5.00));
+        m.put("claude-haiku-5.5",  price(0.10, 0.50, 0.01));
+        m.put("claude-sonnet-5",   price(2.00, 10.00, 0.20));
+        m.put("claude-sonnet-5.5", price(2.00, 10.00, 0.10));
+        m.put("claude-sonnet-5.6", price(2.00, 10.00, 0.10));
+        m.put("claude-opus-5",     price(5.00, 25.00));
         // xAI
-        m.put("grok-4.5",          new double[] { 2.00,  6.00 });
+        m.put("grok-4.5",          price(2.00, 6.00));
         DEFAULT_PRICES = m;
+    }
+
+    private static double[] price(double in, double out) {
+        return price(in, out, in / 10);
+    }
+
+    private static double[] price(double in, double out, double cached) {
+        return new double[] { in, out, cached };
     }
 
     /** Per-request cost record. */
@@ -84,8 +109,8 @@ public class CostEstimator {
     public CostEstimator(CopilotLensConfig config) { this.config = config; }
 
     /**
-     * Estimate per-request cost. Requests with no model or no token data
-     * contribute 0; they're summarised in the row count anyway.
+     * Estimate per-request cost. Requests with no model, price or token data
+     * contribute 0; see {@link #unpriced}.
      */
     public List<Cost> estimate(List<CopilotRequest> requests) {
         List<Cost> out = new ArrayList<>(requests.size());
@@ -93,7 +118,10 @@ public class CostEstimator {
             String model = r.model();
             if (model == null || model.isBlank()) continue;
             double[] price = priceFor(model);
-            double in = (r.inputTokens()  / 1_000_000.0) * price[0];
+            if (price == null) price = new double[3];
+            // Cached input is part of inputTokens.
+            long cached = r.aggregate() == null ? 0 : r.aggregate().cacheReadTokens();
+            double in = ((r.inputTokens() - cached) * price[0] + cached * price[2]) / 1_000_000.0;
             double outCost = (r.outputTokens() / 1_000_000.0) * price[1];
             out.add(new Cost(r.timestamp().toLocalDate(), model,
                     r.inputTokens(), r.outputTokens(), in, outCost));
@@ -137,10 +165,22 @@ public class CostEstimator {
         return rows;
     }
 
+    /** Models that used tokens but have no price, with their token totals. */
+    public Map<String, Long> unpriced(List<CopilotRequest> requests) {
+        Map<String, Long> out = new TreeMap<>();
+        for (CopilotRequest r : requests) {
+            long tokens = (long) r.inputTokens() + r.outputTokens();
+            if (tokens == 0) continue;
+            String model = r.model() == null || r.model().isBlank() ? "unknown" : r.model();
+            if (priceFor(model) == null) out.merge(model, tokens, Long::sum);
+        }
+        return out;
+    }
+
     /**
-     * Look up [inputPerMTok, outputPerMTok] for a model. Overrides via
-     * {@code cost.input.<model>} / {@code cost.output.<model>} win;
-     * otherwise substring-match the hardcoded table; otherwise 0.
+     * {input, output, cached} per 1M tokens, or null when unknown. Config
+     * {@code cost.input.<model>} / {@code cost.output.<model>} win; otherwise
+     * the longest table key in the name.
      */
     private double[] priceFor(String model) {
         String lower = model.toLowerCase(Locale.ROOT);
@@ -150,18 +190,25 @@ public class CostEstimator {
         if (inOverride != null && !inOverride.isBlank()
                 && outOverride != null && !outOverride.isBlank()) {
             try {
-                return new double[] {
-                        Double.parseDouble(inOverride),
-                        Double.parseDouble(outOverride)
-                };
+                double in = Double.parseDouble(inOverride);
+                double out = Double.parseDouble(outOverride);
+                String cached = config.get("cost.cached." + lower);
+                return cached == null || cached.isBlank()
+                        ? price(in, out) : price(in, out, Double.parseDouble(cached));
             } catch (NumberFormatException ignored) {
                 // fall through to defaults
             }
         }
-        // 2) hardcoded substring match
-        for (var e : DEFAULT_PRICES.entrySet()) {
-            if (lower.contains(e.getKey())) return e.getValue();
+        // 2) longest table key; "gpt-5" must not price "gpt-5.7-x"
+        String best = null;
+        for (String key : DEFAULT_PRICES.keySet()) {
+            int at = lower.indexOf(key);
+            if (at < 0) continue;
+            int end = at + key.length();
+            if (end < lower.length() && (lower.charAt(end) == '.'
+                    || Character.isDigit(lower.charAt(end)))) continue;
+            if (best == null || key.length() > best.length()) best = key;
         }
-        return new double[] { 0.0, 0.0 };
+        return best == null ? null : DEFAULT_PRICES.get(best);
     }
 }

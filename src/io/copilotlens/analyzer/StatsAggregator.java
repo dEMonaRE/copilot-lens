@@ -17,8 +17,8 @@ public class StatsAggregator {
 
     public record Report(
             int requestCount,
-            int totalInputTokens,
-            int totalOutputTokens,
+            long totalInputTokens,
+            long totalOutputTokens,
             double avgInputTokens,
             double avgOutputTokens,
             int maxInputTokens,
@@ -55,13 +55,28 @@ public class StatsAggregator {
                     0, 0, 0, 0);
         }
 
-        int count = requests.size();
-        int totalIn = requests.stream().mapToInt(CopilotRequest::inputTokens).sum();
-        int totalOut = requests.stream().mapToInt(CopilotRequest::outputTokens).sum();
-        int maxIn = requests.stream().mapToInt(CopilotRequest::inputTokens).max().orElse(0);
-        int maxOut = requests.stream().mapToInt(CopilotRequest::outputTokens).max().orElse(0);
+        int count = requests.stream().mapToInt(CopilotRequest::requestCount).sum();
+        long totalIn = requests.stream().mapToLong(CopilotRequest::inputTokens).sum();
+        long totalOut = requests.stream().mapToLong(CopilotRequest::outputTokens).sum();
+        // Averages only cover requests whose tokens are known.
+        int inCount = requests.stream().filter(r -> r.inputTokens() > 0)
+                .mapToInt(CopilotRequest::requestCount).sum();
+        // A turn total covers all calls of its turn, so each of them counts.
+        int outCount = requests.stream()
+                .filter(r -> r.outputTokens() > 0
+                        || r.tokenSource() == CopilotRequest.TokenSource.TURN_TOTAL)
+                .mapToInt(CopilotRequest::requestCount).sum();
+        // Max, top-N and tempo are per single request, so aggregates are left out.
+        List<CopilotRequest> single = requests.stream()
+                .filter(r -> r.aggregate() == null)
+                .collect(Collectors.toList());
+        int maxIn = single.stream().mapToInt(CopilotRequest::inputTokens).max().orElse(0);
+        int maxOut = single.stream()
+                .filter(r -> r.tokenSource() != CopilotRequest.TokenSource.TURN_TOTAL)
+                .mapToInt(CopilotRequest::outputTokens).max().orElse(0);
 
-        List<CopilotRequest> largest = requests.stream()
+        List<CopilotRequest> largest = single.stream()
+                .filter(r -> r.inputTokens() > 0)
                 .sorted(Comparator.comparingInt(CopilotRequest::inputTokens).reversed())
                 .limit(10)
                 .collect(Collectors.toList());
@@ -70,10 +85,10 @@ public class StatsAggregator {
         Map<LocalDate, Integer> daily = new TreeMap<>();
         for (CopilotRequest r : requests) {
             String hourKey = r.timestamp().getHour() + ":00";
-            hourly.merge(hourKey, 1, Integer::sum);
+            hourly.merge(hourKey, r.requestCount(), Integer::sum);
 
             LocalDate day = r.timestamp().toLocalDate();
-            daily.merge(day, 1, Integer::sum);
+            daily.merge(day, r.requestCount(), Integer::sum);
         }
 
         long firstMs = requests.get(0).timestamp()
@@ -85,10 +100,10 @@ public class StatsAggregator {
         // each inter-event delta, capping any single gap at MAX_GAP_MS so
         // a paused session isn't counted as hours of activity.
         long activeDurationMs = 0;
-        if (requests.size() >= 2) {
-            long[] ts = new long[requests.size()];
-            for (int i = 0; i < requests.size(); i++) {
-                ts[i] = requests.get(i).timestamp()
+        if (single.size() >= 2) {
+            long[] ts = new long[single.size()];
+            for (int i = 0; i < single.size(); i++) {
+                ts[i] = single.get(i).timestamp()
                         .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
             }
             java.util.Arrays.sort(ts);
@@ -107,7 +122,7 @@ public class StatsAggregator {
         int latencyCount = 0;
         for (CopilotRequest r : requests) {
             if (r.model() != null && !r.model().isEmpty()) {
-                modelDist.merge(r.model(), 1, Integer::sum);
+                modelDist.merge(r.model(), r.requestCount(), Integer::sum);
             }
             if (r.provider() != null && !r.provider().isEmpty()) {
                 providerDist.merge(r.provider(), 1, Integer::sum);
@@ -123,17 +138,17 @@ public class StatsAggregator {
         int reported = 0, estimated = 0, heuristic = 0, noneTok = 0;
         for (CopilotRequest r : requests) {
             switch (r.tokenSource() == null ? CopilotRequest.TokenSource.NONE : r.tokenSource()) {
-                case REPORTED -> reported++;
-                case ESTIMATED -> estimated++;
-                case ESTIMATED_HEURISTIC -> heuristic++;
-                case NONE -> noneTok++;
+                case REPORTED, TURN_TOTAL -> reported += r.requestCount();
+                case ESTIMATED -> estimated += r.requestCount();
+                case ESTIMATED_HEURISTIC -> heuristic += r.requestCount();
+                case NONE -> noneTok += r.requestCount();
             }
         }
 
         return new Report(
                 count, totalIn, totalOut,
-                (double) totalIn / count,
-                (double) totalOut / count,
+                inCount == 0 ? 0 : (double) totalIn / inCount,
+                outCount == 0 ? 0 : (double) totalOut / outCount,
                 maxIn, maxOut, largest, requests, hourly, daily,
                 firstMs, lastMs, activeDurationMs,
                 modelDist, providerDist, avgLatency, latencyCount,

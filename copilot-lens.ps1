@@ -20,6 +20,11 @@ $Candidates = @(
     "C:\Program Files\Git\usr\bin\bash.exe",
     "C:\Program Files (x86)\Git\bin\bash.exe"
 )
+# Git installed outside Program Files: <git>\cmd\git.exe -> <git>\bin\bash.exe
+$gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+if ($gitCmd) {
+    $Candidates += Join-Path (Split-Path (Split-Path $gitCmd.Source)) "bin\bash.exe"
+}
 # Add bash from PATH if available
 $bashCmd = Get-Command bash.exe -ErrorAction SilentlyContinue
 if ($bashCmd) {

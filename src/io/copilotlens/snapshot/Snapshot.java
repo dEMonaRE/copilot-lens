@@ -23,15 +23,15 @@ public record Snapshot(
         String createdAt,      // ISO local datetime
         String ide,            // "vscode" | "idea" | "mixed"
         int requestCount,
-        int totalInputTokens,
-        int totalOutputTokens
+        long totalInputTokens,
+        long totalOutputTokens
 ) {
 
     public LocalDate localDate() {
         return LocalDate.parse(date);
     }
 
-    public int totalTokens() {
+    public long totalTokens() {
         return totalInputTokens + totalOutputTokens;
     }
 
@@ -42,9 +42,9 @@ public record Snapshot(
                 .collect(Collectors.toList());
 
         String ide = detectIde(today);
-        int count = today.size();
-        int in = today.stream().mapToInt(CopilotRequest::inputTokens).sum();
-        int out = today.stream().mapToInt(CopilotRequest::outputTokens).sum();
+        int count = today.stream().mapToInt(CopilotRequest::requestCount).sum();
+        long in = today.stream().mapToLong(CopilotRequest::inputTokens).sum();
+        long out = today.stream().mapToLong(CopilotRequest::outputTokens).sum();
 
         return new Snapshot(
                 date.toString(),

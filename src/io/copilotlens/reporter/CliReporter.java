@@ -41,16 +41,22 @@ public class CliReporter {
         this.ansi = ansi;
     }
 
+    /** The live view of {@code watch}. */
     public void print(Report report) {
         printBanner();
+        printModelDistribution(report);
+        printDetails(report);
+    }
+
+    /** The sections {@code --full} adds below the summary. */
+    public void printDetails(Report report) {
         printStats(report);
+        printCliUsage(report);
         if (!report.dailyDistribution().isEmpty()) {
             printDailyHistory(report.dailyDistribution());
         }
         printContextSnapshot(report);
-        printModelDistribution(report);
         printProviderDistribution(report);
-        printLatencySummary(report);
         printTopRequests(report.largestRequests());
         printHourlyDistribution(report.hourlyDistribution());
         printFooter(report);
@@ -58,10 +64,7 @@ public class CliReporter {
 
     public void printHistory(Report report) {
         printBanner();
-        c(BOLD, "Daily History (--history)");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Daily request history");
         if (report.dailyDistribution().isEmpty()) {
             c(GRAY, "  No data yet.");
             System.out.println();
@@ -69,10 +72,8 @@ public class CliReporter {
         }
         int max = report.dailyDistribution().values().stream().max(Integer::compare).orElse(1);
         for (Map.Entry<LocalDate, Integer> e : report.dailyDistribution().entrySet()) {
-            int barWidth = (int) (40.0 * e.getValue() / max);
-            System.out.printf(Locale.ROOT, "  %s  ", e.getKey());
-            c(GREEN, repeat('#', Math.max(0, barWidth)));
-            System.out.printf(Locale.ROOT, " %d requests%n", e.getValue());
+            System.out.printf(Locale.ROOT, "  %s  %,7d  ", e.getKey(), e.getValue());
+            System.out.println(bar(e.getValue(), max, 40));
         }
     }
 
@@ -82,87 +83,100 @@ public class CliReporter {
     }
 
     private void printBanner() {
-        c(CYAN, "+================================================================+\n");
-        c(CYAN, "|                                                                |\n");
-        c(CYAN, "|   "); c(BOLD, "GitHub Copilot Lens"); c(CYAN, "                                       |\n");
-        c(CYAN, "|   "); c(DIM, "Token & Premium Usage Analyzer"); c(CYAN, "                          |\n");
-        c(CYAN, "|                                                                |\n");
-        c(CYAN, "+================================================================+\n");
+        new DashboardReporter(ansi).header();
+    }
+
+    private void section(String title) {
+        System.out.println();
+        System.out.print("  ");
+        c(BOLD, title.toUpperCase(Locale.ROOT));
+        System.out.println();
+        c(GRAY, "  " + repeat('─', 72));
         System.out.println();
     }
 
     private void printStats(Report r) {
-        c(BOLD, "Overall Usage");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Per request");
+        System.out.println("  Average input     " + tokens(r.avgInputTokens(), " tokens"));
+        System.out.println("  Average output    " + tokens(r.avgOutputTokens(), " tokens"));
+        System.out.println("  Largest input     " + tokens(r.maxInputTokens(), " tokens"));
+        System.out.println("  Largest output    " + tokens(r.maxOutputTokens(), " tokens"));
+        if (r.latencySampleCount() > 0) {
+            System.out.printf(Locale.ROOT, "  Average latency   %,.0f ms (%,d samples)%n",
+                    r.avgLatencyMs(), r.latencySampleCount());
+        }
+        // Gap-capped active duration so paused sessions aren't counted as hours of activity.
+        long durationMs = r.activeDurationMs();
+        if (durationMs > 0) {
+            long singles = r.allRequests().stream().filter(q -> q.aggregate() == null).count();
+            System.out.printf(Locale.ROOT, "  Tempo             %.1f requests per active hour%n",
+                    singles / (durationMs / 3_600_000.0));
+        }
+    }
 
-        System.out.printf(Locale.ROOT, "  Request count     %,d (each = 1 premium request)%n", r.requestCount());
-        System.out.printf(Locale.ROOT, "  Total input tok   %,d%n", r.totalInputTokens());
-        System.out.printf(Locale.ROOT, "  Total output tok  %,d%n", r.totalOutputTokens());
-        System.out.printf(Locale.ROOT, "  Avg input         %,.0f tok/request%n", r.avgInputTokens());
-        System.out.printf(Locale.ROOT, "  Avg output        %,.0f tok/request%n", r.avgOutputTokens());
-        System.out.printf(Locale.ROOT, "  Max input         %,d tok%n", r.maxInputTokens());
-        System.out.printf(Locale.ROOT, "  Max output        %,d tok%n", r.maxOutputTokens());
-        System.out.println();
+    private static String tokens(double value, String unit) {
+        return value > 0 ? String.format(Locale.ROOT, "%,.0f%s", value, unit) : "unknown";
+    }
 
-        if (r.requestCount() > 0) {
-            // P1.4: use gap-capped active duration so paused sessions aren't
-            // counted as hours of activity.
-            long durationMs = r.activeDurationMs();
-            if (durationMs > 0) {
-                double perHour = r.requestCount() / (durationMs / 3_600_000.0);
-                c(BOLD, "Tempo: ");
-                System.out.printf(Locale.ROOT, "%.1f requests/hour%n", perHour);
-            }
+    /** Per-model totals for the records that carry Copilot's own counters. */
+    private void printCliUsage(Report r) {
+        Map<String, long[]> byModel = new java.util.TreeMap<>();
+        Map<String, Double> premium = new java.util.HashMap<>();
+        long unknownInput = 0;
+        for (CopilotRequest q : r.allRequests()) {
+            CopilotRequest.Aggregate a = q.aggregate();
+            if (a == null) continue;
+            long[] t = byModel.computeIfAbsent(String.valueOf(q.model()), k -> new long[4]);
+            t[0] += a.requests();
+            t[1] += q.inputTokens();
+            t[2] += a.cacheReadTokens();
+            t[3] += q.outputTokens();
+            premium.merge(String.valueOf(q.model()), a.premiumRequests(), Double::sum);
+            if (q.inputTokens() == 0) unknownInput += a.requests();
+        }
+        if (byModel.isEmpty()) return;
+
+        section("Copilot CLI (reported by Copilot)");
+        System.out.printf(Locale.ROOT, "  %-22s %9s %9s %9s %9s %8s%n",
+                "model", "requests", "input", "cached", "output", "premium");
+        byModel.forEach((model, t) -> System.out.printf(Locale.ROOT,
+                "  %-22s %,9d %9s %9s %9s %8.0f%n",
+                truncate(model, 21), t[0], DashboardReporter.compact(t[1]),
+                DashboardReporter.compact(t[2]), DashboardReporter.compact(t[3]), premium.get(model)));
+        if (unknownInput > 0) {
+            c(GRAY, String.format(Locale.ROOT,
+                    "  %,d requests have no input/premium data yet (session not closed).", unknownInput));
+            System.out.println();
         }
     }
 
     private void printDailyHistory(Map<LocalDate, Integer> daily) {
         if (daily.size() < 2) return;
-        c(BOLD, "Daily Trend (last " + daily.size() + " days)");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Daily requests (" + daily.size() + " active days)");
         int max = daily.values().stream().max(Integer::compare).orElse(1);
-        daily.forEach((d, count) ->
-            System.out.println("  " + d + "  " + bar(count, max, 30) + " " + count));
+        daily.forEach((d, count) -> System.out.println(
+                String.format(Locale.ROOT, "  %s  %,7d  ", d, count) + bar(count, max, 40)));
     }
 
-    /** Build a # bar (ANSI green) scaled to value/max over {@code width} chars. */
+    /** Build a green bar scaled to value/max over {@code width} chars. */
     private String bar(int value, int max, int width) {
-        int w = max <= 0 ? 0 : (int) ((long) width * value / max);
-        return colorStr(GREEN, repeat('#', Math.max(0, w)));
+        return colorStr(GREEN, DashboardReporter.bar(value, max, width));
     }
 
     private void printTopRequests(List<CopilotRequest> largest) {
         if (largest.isEmpty()) return;
-        c(BOLD, "Top 10 Most Expensive Requests");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Top 10 largest requests");
 
         int maxTokens = Math.max(1, largest.get(0).inputTokens());
         for (int i = 0; i < largest.size(); i++) {
             CopilotRequest r = largest.get(i);
-            String ideB = ideBadge(r.ide());
-            String row = String.format(Locale.ROOT, "  %2d. %s%s  %,6d tok  %s",
-                    i + 1, formatTime(r.timestamp()), ideB, r.inputTokens(),
-                    bar(r.inputTokens(), maxTokens, 35));
-            // Output token rozeti: log formatında response body'si yoksa
-            // "(response not logged)" rozeti göster.
-            if (r.outputTokens() == 0 && r.inputTokens() > 0) {
-                row += colorStr(DIM, "  (response not logged)");
-            }
-            System.out.println(row);
+            System.out.println(String.format(Locale.ROOT, "  %2d. %s %s%s  %7s  ",
+                    i + 1, r.timestamp().toLocalDate(), formatTime(r.timestamp()), ideBadge(r.ide()),
+                    DashboardReporter.compact(r.inputTokens()))
+                    + bar(r.inputTokens(), maxTokens, 25));
 
             if (r.summary() != null && !r.summary().isEmpty()) {
-                c(GRAY, "      +-- ");
-                c(DIM, truncate(r.summary(), 70));
-                System.out.println();
-            }
-            if (r.workspaceHint() != null) {
-                c(GRAY, "      file: " + r.workspaceHint());
+                c(GRAY, "      " + truncate(r.summary().replaceAll("\\s+", " "), 66));
                 System.out.println();
             }
         }
@@ -170,40 +184,24 @@ public class CliReporter {
 
     private void printModelDistribution(Report r) {
         if (r.modelDistribution().isEmpty()) return;
-        c(BOLD, "Model Distribution");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
-        int total = r.modelDistribution().values().stream().mapToInt(Integer::intValue).sum();
-        for (var e : r.modelDistribution().entrySet()) {
-            int pct = (int) (100.0 * e.getValue() / total);
-            System.out.printf(Locale.ROOT, "  %-30s  %s %,4d (%d%%)%n",
-                    truncate(e.getKey(), 30), bar(pct, 100, 40), e.getValue(), pct);
-        }
+        section("Requests by model");
+        printShares(r.modelDistribution());
     }
 
     private void printProviderDistribution(Report r) {
         if (r.providerDistribution().isEmpty()) return;
-        c(BOLD, "Provider Distribution");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
-        int total = r.providerDistribution().values().stream().mapToInt(Integer::intValue).sum();
-        for (var e : r.providerDistribution().entrySet()) {
-            int pct = (int) (100.0 * e.getValue() / total);
-            System.out.printf(Locale.ROOT, "  %-30s  %s %,4d (%d%%)%n",
-                    truncate(e.getKey(), 30), bar(pct, 100, 40), e.getValue(), pct);
-        }
+        section("Requests by provider");
+        printShares(r.providerDistribution());
     }
 
-    private void printLatencySummary(Report r) {
-        if (r.latencySampleCount() == 0) return;
-        c(BOLD, "Latency");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
-        System.out.printf(Locale.ROOT, "  Avg latency      %,.0f ms  (over %,d samples)%n",
-                r.avgLatencyMs(), r.latencySampleCount());
+    private void printShares(Map<String, Integer> counts) {
+        int total = counts.values().stream().mapToInt(Integer::intValue).sum();
+        int max = counts.values().stream().max(Integer::compare).orElse(1);
+        counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
+                .forEach(e -> System.out.println(String.format(Locale.ROOT, "  %-34s %,7d %5.1f%%  ",
+                        truncate(e.getKey(), 33), e.getValue(), 100.0 * e.getValue() / total)
+                        + bar(e.getValue(), max, 20)));
     }
 
     /**
@@ -224,10 +222,7 @@ public class CliReporter {
         }
         if (events.isEmpty()) return;
 
-        c(BOLD, "Context Snapshots (IntelliJ session.usage_info)");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Context Snapshots (IntelliJ session.usage_info)");
 
         int firstCtx = 0, firstLimit = 0, firstConv = 0, firstSys = 0, firstTools = 0;
         int lastCtx = 0, lastLimit = 0, lastConv = 0;
@@ -265,66 +260,34 @@ public class CliReporter {
 
     private void printHourlyDistribution(Map<String, Integer> hourly) {
         if (hourly.isEmpty()) return;
-        c(BOLD, "Hourly Distribution");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
+        section("Requests by hour");
 
         int max = hourly.values().stream().max(Integer::compare).orElse(1);
         for (int h = 0; h < 24; h++) {
-            String key = h + ":00";
-            int count = hourly.getOrDefault(key, 0);
+            int count = hourly.getOrDefault(h + ":00", 0);
             if (count == 0) continue;
-            String prefix = ansi ? colorStr(BOLD, key) + "  " : key + "  ";
-            System.out.println(prefix + bar(count, max, 30) + " " + count);
+            System.out.println(String.format(Locale.ROOT, "  %02d:00  %,7d  ", h, count)
+                    + bar(count, max, 40));
         }
     }
 
     private void printFooter(Report r) {
         System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
-
-        if (r.totalInputTokens() > 50_000) {
-            c(RED, "WARNING: 50k+ tokens used in this session.");
-            System.out.println();
-            c(GRAY, "   To narrow context: close open files in IDE, close .md files.");
-            System.out.println();
+        if (r.maxInputTokens() > 50_000) {
+            c(YELLOW, "  A request used 50k+ input tokens. Close unused files to narrow the context.");
             System.out.println();
         }
-
-        // Token kaynak ayrımı — yalnızca birden fazla kaynak varsa göster
-        int total = r.reportedRequestCount() + r.estimatedRequestCount()
-                + r.estimatedHeuristicRequestCount() + r.noneTokenRequestCount();
-        if (total > 0) {
-            int sources = 0;
-            if (r.reportedRequestCount() > 0) sources++;
-            if (r.estimatedRequestCount() > 0) sources++;
-            if (r.estimatedHeuristicRequestCount() > 0) sources++;
-            if (r.noneTokenRequestCount() > 0) sources++;
-            if (sources > 1) {
-                c(GRAY, "  Token source: ");
-                System.out.printf(Locale.ROOT,
-                        "%,d reported / %,d BPE-estimated / %,d heuristic / %,d unknown%n",
-                        r.reportedRequestCount(), r.estimatedRequestCount(),
-                        r.estimatedHeuristicRequestCount(), r.noneTokenRequestCount());
-                c(GRAY, "    (reported = log usage line; BPE = jtokkit local count;");
-                System.out.println();
-                c(GRAY, "     heuristic = char-based estimate when no body; unknown = tokenless)");
-                System.out.println();
-            }
+        if (r.noneTokenRequestCount() > 0) {
+            c(GRAY, String.format(Locale.ROOT,
+                    "  %,d requests have no token data in their logs; totals exclude them.",
+                    r.noneTokenRequestCount()));
+            System.out.println();
         }
-
-        c(GRAY, "  HTML report : copilot-lens report");
-        System.out.println();
-        c(GRAY, "  History     : copilot-lens gain --history");
-        System.out.println();
-        c(GRAY, "  Discover    : copilot-lens discover");
-        System.out.println();
-        c(GRAY, "  Live watch  : copilot-lens watch");
-        System.out.println();
-        c(GRAY, "  JSON export : copilot-lens export json");
-        System.out.println();
+        int estimated = r.estimatedRequestCount() + r.estimatedHeuristicRequestCount();
+        if (estimated > 0) {
+            c(GRAY, String.format(Locale.ROOT, "  %,d requests have estimated token counts.", estimated));
+            System.out.println();
+        }
     }
 
     /** IDE renkli badge. VSCode mavi, IntelliJ mor, Cursor cyan, Windsurf magenta. */
@@ -334,6 +297,7 @@ public class CliReporter {
             case INTELLIJ -> colorStr(MAGENTA, " IDEA ");
             case CURSOR   -> colorStr(CYAN, " Cursor");
             case WINDSURF -> colorStr(RED, " Wndsrf");
+            case CLI      -> colorStr(GREEN, " CLI   ");
         };
     }
 
@@ -364,7 +328,7 @@ public class CliReporter {
             return;
         }
 
-        int max = points.stream().mapToInt(TrendPoint::totalTokens).max().orElse(1);
+        long max = Math.max(1, points.stream().mapToLong(TrendPoint::totalTokens).max().orElse(1));
         int barWidth = Math.min(40, Math.max(8, 64 - 18));
         for (TrendPoint p : points) {
             int w = (int) ((double) p.totalTokens() / max * barWidth);
@@ -398,13 +362,7 @@ public class CliReporter {
 
     /** P1.2: render the Effectiveness Score card with categories and tips. */
     public void printScore(Score score) {
-        printBanner();
-        c(BOLD, "Effectiveness Score");
-        System.out.println();
-        c(GRAY, repeat('-', 64));
-        System.out.println();
-        System.out.printf(Locale.ROOT, "  Total: %d / %d%n", score.total(), score.maxTotal());
-        System.out.println();
+        section("Effectiveness Score  " + score.total() + " / " + score.maxTotal());
         printCategoryRow(score.promptQuality());
         printCategoryRow(score.toolUtilization());
         printCategoryRow(score.efficiency());
@@ -412,7 +370,7 @@ public class CliReporter {
         printCategoryRow(score.engagement());
         if (!score.tips().isEmpty()) {
             System.out.println();
-            c(BOLD, "Tips:");
+            c(BOLD, "  Tips:");
             System.out.println();
             for (String tip : score.tips()) {
                 c(GRAY, "  - ");
@@ -423,8 +381,10 @@ public class CliReporter {
     }
 
     private void printCategoryRow(CategoryScore c) {
-        System.out.printf(Locale.ROOT, "  %-18s  %3d / %d   %s%n",
-                c.label(), c.score(), c.maxScore(), c.detail());
+        System.out.println(String.format(Locale.ROOT, "  %-18s %2d/%d  ", c.label(), c.score(), c.maxScore())
+                + colorStr(GREEN, String.format("%-10s",
+                        DashboardReporter.bar(c.score(), c.maxScore(), 10)))
+                + "  " + c.detail());
     }
 
     private void color(String color, String text) {

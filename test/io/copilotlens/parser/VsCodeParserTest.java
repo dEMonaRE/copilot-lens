@@ -18,7 +18,7 @@ public class VsCodeParserTest {
     private static final List<String> FAILURES = new ArrayList<>();
 
     public static void main(String[] args) throws Exception {
-        run("format2_noBody_heuristicFallback", VsCodeParserTest::format2_noBody_heuristicFallback);
+        run("format2_noBody_tokensUnknown", VsCodeParserTest::format2_noBody_tokensUnknown);
         run("format2_withBody_estimated", VsCodeParserTest::format2_withBody_estimated);
         run("format2_ccreqMerge", VsCodeParserTest::format2_ccreqMerge);
         run("format1_postLine_counted", VsCodeParserTest::format1_postLine_counted);
@@ -78,9 +78,9 @@ public class VsCodeParserTest {
 
     /**
      * Yeni VSCode log formatı: fetchCompletions var ama body'si yok
-     * (tipik enterprise senaryosu). Heuristic fallback input tahmini yapmalı.
+     * (tipik enterprise senaryosu). Token sayısı uydurulmamalı.
      */
-    static void format2_noBody_heuristicFallback() throws Exception {
+    static void format2_noBody_tokensUnknown() throws Exception {
         String log = String.join("\n",
                 "2026-08-22 01:06:55.731 [info] [fetchCompletions] Request 66490d5a at <https://proxy.individual.githubcopilot.com/v1/engines/gpt-4o-mini-2024-07-18/completions> finished with 200 status after 405.9ms",
                 ""  // boş satır — body yok
@@ -93,13 +93,8 @@ public class VsCodeParserTest {
         // Model tespit edilmeli
         assertEquals("gpt-4o-mini-2024-07-18", r.model(), "Model URL'den çıkarılmalı");
 
-        // Body bulunamadı → heuristic ile bir input tahmini olmalı (0 değil)
-        assertTrue(r.inputTokens() > 0,
-                "Heuristic fallback 0 yerine makul bir tahmin dönmeli, geldi: " + r.inputTokens());
-
-        // ESTIMATED_HEURISTIC source olmalı
-        assertEquals(CopilotRequest.TokenSource.ESTIMATED_HEURISTIC, r.tokenSource(),
-                "Body yok → ESTIMATED_HEURISTIC beklenir");
+        assertEquals(0, r.inputTokens(), "Body yok → input bilinmiyor");
+        assertEquals(CopilotRequest.TokenSource.NONE, r.tokenSource(), "Body yok → NONE");
     }
 
     /**
@@ -124,7 +119,7 @@ public class VsCodeParserTest {
 
     /**
      * ccreq success satırı tek başına geldiğinde fetchCompletions ile merge
-     * olmalı; aksi halde heuristic ile input tahmini yapılmalı.
+     * olmalı; aksi halde token sayısı bilinmiyor kalmalı.
      */
     static void format2_ccreqMerge() throws Exception {
         String log = String.join("\n",
@@ -138,9 +133,8 @@ public class VsCodeParserTest {
         assertEquals("gpt-4o-mini-2024-07-18", r.model(), "Model adı ccreq'ten alınmalı");
         assertEquals("title", r.provider(), "Provider ccreq'ten alınmalı");
         assertEquals(567, r.latencyMs().intValue(), "Latency ccreq'ten alınmalı");
-        assertTrue(r.inputTokens() > 0, "ccreq summary'den heuristic tahmin > 0 olmalı");
-        assertEquals(CopilotRequest.TokenSource.ESTIMATED_HEURISTIC, r.tokenSource(),
-                "Body yok → ESTIMATED_HEURISTIC beklenir");
+        assertEquals(0, r.inputTokens(), "ccreq satırında token yok");
+        assertEquals(CopilotRequest.TokenSource.NONE, r.tokenSource(), "Body yok → NONE");
     }
 
     /**

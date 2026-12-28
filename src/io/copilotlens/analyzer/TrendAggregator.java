@@ -29,10 +29,10 @@ public class TrendAggregator {
     public record TrendPoint(
             String label,         // YYYY-MM-DD | YYYY-Www | YYYY-MM
             int requestCount,
-            int totalInputTokens,
-            int totalOutputTokens
+            long totalInputTokens,
+            long totalOutputTokens
     ) {
-        public int totalTokens() {
+        public long totalTokens() {
             return totalInputTokens + totalOutputTokens;
         }
     }
@@ -40,10 +40,10 @@ public class TrendAggregator {
     public List<TrendPoint> aggregate(List<Snapshot> snapshots, Period period) {
         if (snapshots.isEmpty()) return List.of();
 
-        TreeMap<String, int[]> buckets = new TreeMap<>();
+        TreeMap<String, long[]> buckets = new TreeMap<>();
         for (Snapshot s : snapshots) {
             String key = bucketKey(s.localDate(), period);
-            int[] agg = buckets.computeIfAbsent(key, k -> new int[3]);
+            long[] agg = buckets.computeIfAbsent(key, k -> new long[3]);
             agg[0] += s.requestCount();
             agg[1] += s.totalInputTokens();
             agg[2] += s.totalOutputTokens();
@@ -51,8 +51,8 @@ public class TrendAggregator {
 
         List<TrendPoint> points = new ArrayList<>(buckets.size());
         for (var e : buckets.entrySet()) {
-            int[] a = e.getValue();
-            points.add(new TrendPoint(e.getKey(), a[0], a[1], a[2]));
+            long[] a = e.getValue();
+            points.add(new TrendPoint(e.getKey(), (int) a[0], a[1], a[2]));
         }
         return points;
     }

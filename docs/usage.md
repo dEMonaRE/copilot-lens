@@ -23,17 +23,20 @@ By default, only console output is produced. No files are written to your curren
 | `copilot-lens` | Git Bash / any POSIX shell (after `./install.sh`) | `copilot-lens <args>` |
 | `./copilot-lens.sh` | Git Bash (project directory) | `./copilot-lens.sh <args>` |
 | `.\copilot-lens.ps1` | PowerShell 5.1+ | `.\copilot-lens.ps1 <args>` |
+| `copilot-lens.cmd` | cmd / PowerShell (repo folder on `PATH`) | `copilot-lens <args>` |
 
-All three accept the same arguments.
+All of them accept the same arguments.
 
 ## Commands
 
 ### `copilot-lens` (default)
 
-Single-shot report. Console output only.
+Short summary: all-time totals, the last 7 days, token usage per model and the Effectiveness Score breakdown. Console output only.
 
 ```bash
 copilot-lens                                # auto-detect IDE
+copilot-lens --days=30                      # longer recent window (max 90)
+copilot-lens --full                         # add the detailed report
 copilot-lens --ide=idea                     # force IntelliJ
 copilot-lens --ide=vscode                   # force VSCode
 copilot-lens --log=/path/to/custom.log      # manual log file
@@ -41,7 +44,7 @@ copilot-lens --log=/path/to/custom.log      # manual log file
 
 ### `copilot-lens gain`
 
-Alias for default behavior; matches RTK's `gain` naming.
+Daily request history; matches RTK's `gain` naming.
 
 ### `copilot-lens gain --history`
 
@@ -51,7 +54,7 @@ Daily trend of requests over time. Useful for weekly/monthly review.
 
 Finds optimization opportunities:
 - Largest single request (and what to do about it)
-- Most-frequent-context-file (close it in IDE)
+- Most-active workspace (folder name, VS Code)
 - Low signal/noise (latency proxy: heavy input, short round-trip)
 - Bloated summary ratio (chat-session data)
 - Workspace repetition (chat-session data)
@@ -109,21 +112,25 @@ cat copilot-lens-export.json | jq '.requests[] | select(.inputTokens > 1000)'
 
 ### `copilot-lens report`
 
-Writes HTML report to `copilot-lens-report.html`. Open in any browser. Dark mode auto-detected. Includes:
-- KPI grid (requests, tokens, max)
-- Effectiveness Score card (5 categories + tips)
-- Cumulative Tokens by IDE (line chart)
-- Model Distribution (donut)
-- Daily Trend (bar chart + table)
-- Top 10 Most Expensive Requests
+Writes HTML report to `copilot-lens-report.html` in the current directory. Self-contained, dark mode auto-detected. Every chart has a legend; hover a bar for the exact value. Includes:
+- Summary cards (requests, tokens, daily average, recent days, premium requests, estimated cost, score)
+- Daily tokens by model and by source, daily requests by source (weekly beyond 120 days)
+- Donuts and a table for models and sources
+- Last N days (`--days=N`)
+- Effectiveness Score breakdown
+- Estimated API cost per month
+- Requests by hour of day
+- 10 largest requests
+
+It is built from the logs, so no snapshots are needed.
 
 ### `copilot-lens score`
 
-Prints the 0–100 Effectiveness Score with all 5 categories and improvement tips. Useful as a daily check without the full HTML report. Mirrors the score card in the HTML report.
+Prints the 0–100 Effectiveness Score with all 5 categories and improvement tips. Useful as a daily check without the full HTML report. Mirrors the score card in the HTML report. The calculation is described in the [README](../README.md#effectiveness-score).
 
 ### `copilot-lens mcp` (Windows only for invocation counts)
 
-Lists configured MCP servers and how many times each was invoked across your chat sessions. Helps identify MCP servers you configured but never use.
+Lists configured MCP servers (including `~/.copilot/mcp-config.json` and `~/.allx/config.json`) and how many times each was called in Copilot CLI, VS Code chat and allx sessions. Helps identify MCP servers you configured but never use.
 
 ### `copilot-lens search "<query>"` (Windows only for full coverage)
 
@@ -152,10 +159,13 @@ copilot-lens cost --period=weekly
 copilot-lens cost --period=monthly
 ```
 
+Prices are vendor list prices (input, output, cached input) built into `CostEstimator`; long-context surcharges are ignored. Models without a price, such as the local `allianz-coder`, count as $0 and are listed under the table.
+
 Override pricing via config:
 ```properties
 cost.input.gpt-4o=2.50
 cost.output.gpt-4o=10.00
+cost.cached.gpt-4o=1.25
 ```
 
 ### `copilot-lens init`
@@ -172,10 +182,11 @@ Equivalent to the old `./install.sh`, but goes through the standard wrapper so o
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--ide=vscode\|idea\|auto` | `auto` | Which IDE log to use (auto = most recent) |
+| `--ide=vscode\|idea\|cursor\|windsurf\|cli\|auto` | `auto` | Data source (auto = latest IDE log plus CLI and VS Code chat sessions) |
 | `--log=<path>` | (auto) | Manual log file path |
 | `--period=daily\|weekly\|monthly` | `daily` | Trend grouping (used by `trend`) |
-| `--days=N` | `30` | How many recent buckets to show (used by `trend`) |
+| `--days=N` | `7` summary, `30` trend | Recent window of the summary (max 90) / trend buckets |
+| `--full` | off | Detailed report after the summary |
 | `--no-ansi` | off | Disable colored output |
 | `--help`, `-h` | off | Show help |
 
@@ -188,9 +199,16 @@ Edit `./config.properties` in the project root:
 log.vscode=${APPDATA}/Code/logs/**/output_logging*.log
 log.idea=${LOCALAPPDATA}/JetBrains/**/log/idea.log
 
-# State & cache
+# Cache
 state.dir=${HOME}/.copilot-lens
 cache.enabled=true
+
+# Copilot CLI and VS Code chat sessions
+cli.enabled=true
+chatsession.enabled=true
+
+# allx CLI (~/.allx); allx.home overrides the folder
+allx.enabled=true
 ```
 
 Lookup order (highest priority first):
@@ -201,15 +219,9 @@ Lookup order (highest priority first):
 
 > **Note:** environment variable override requires shell env-var support. If your environment blocks setting env vars, edit `config.properties` directly — it serves the same purpose.
 
-## Incremental Scanning
+## Parse Cache
 
-By default, copilot-lens remembers which bytes of the log file it has already read:
-
-- **First run**: full parse, results saved to `~/.copilot-lens/cache.json`
-- **Subsequent runs**: only reads new bytes appended since last run
-- **Log rotated/truncated** (size shrinks): detects and re-reads from 0
-
-Disable with `cache.enabled=false` in `config.properties`.
+Parsed log and chat session files are cached in `~/.copilot-lens/cache.json`; a file is parsed again only when its size or modification time changes. Disable with `cache.enabled=false` in `config.properties`.
 
 ## Enabling Verbose Logs
 
@@ -224,17 +236,18 @@ Full step-by-step instructions for VSCode, IntelliJ, Cursor, and Windsurf (menu 
 ### Console Dashboard
 
 ```
-Overall Usage
-----------------------------------------------------------------
-  Request count     47 (each = 1 premium request)
-  Total input tok   18,432
-  Total output tok  6,891
-  ...
+  ALL TIME  2026-10-01 to 2026-12-28, active on 63 of 89 days
+  ────────────────────────────────────────────────────────────────────────
+  Requests          1,240
+  Total tokens      8.4M  (input 8.1M + output 310.2K)
+  Per active day    133.3K tokens, 19 requests
+  Premium requests  42 (Copilot CLI)
 ```
 
-- **Request count** = your actual GitHub premium requests consumed
-- **Input/output tokens** = BPE token counts via jtokkit (GPT-4 encoding)
-- Numbers approximate server-side count by ~5%
+- **Requests** = model calls; this is not the premium request count. **Premium requests** is what Copilot CLI reports.
+- **Tokens** come from Copilot's own usage data where available, otherwise from a BPE count of the logged request body. See the data sources table in the [README](../README.md#data-sources).
+- **Active on N of M days** = days with activity out of the calendar span.
+- **SOURCES** splits the totals into VS Code, Copilot CLI and allx.
 
 ### HTML Report
 

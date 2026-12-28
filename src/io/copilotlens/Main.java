@@ -3,7 +3,7 @@ package io.copilotlens;
 import io.copilotlens.analyzer.Discoverer;
 import io.copilotlens.analyzer.Discoverer.Finding;
 import io.copilotlens.analyzer.EffectivenessScorer;
-import io.copilotlens.analyzer.IncrementalState;
+import io.copilotlens.analyzer.LogCache;
 import io.copilotlens.analyzer.StatsAggregator;
 import io.copilotlens.analyzer.StatsAggregator.Report;
 import io.copilotlens.analyzer.TokenCounter;
@@ -13,15 +13,16 @@ import io.copilotlens.analyzer.TrendAggregator.TrendPoint;
 import io.copilotlens.config.CopilotLensConfig;
 import io.copilotlens.detector.IdeDetector;
 import io.copilotlens.detector.McpScanner;
+import io.copilotlens.parser.AllxParser;
+import io.copilotlens.parser.CopilotCliParser;
 import io.copilotlens.parser.CopilotRequest;
 import io.copilotlens.parser.IntelliJParser;
 import io.copilotlens.parser.LogParser;
 import io.copilotlens.parser.VsCodeForkParser;
 import io.copilotlens.parser.VsCodeParser;
-import io.copilotlens.parser.VsCodeSessionDb;
-import io.copilotlens.parser.VsCodeSessionJson;
-import io.copilotlens.parser.VsCodeSessionJsonl;
+import io.copilotlens.parser.VsCodeChatParser;
 import io.copilotlens.reporter.CliReporter;
+import io.copilotlens.reporter.DashboardReporter;
 import io.copilotlens.reporter.HtmlReporter;
 import io.copilotlens.reporter.JsonReporter;
 import io.copilotlens.snapshot.Snapshot;
@@ -30,7 +31,6 @@ import io.copilotlens.util.DebugLog;
 import io.copilotlens.watch.LogWatcher;
 
 import java.nio.file.Files;
-import java.nio.file.attribute.BasicFileAttributes;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -38,14 +38,13 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
 
 /**
  * copilot-lens CLI entry point.
  *
  * Commands (RTK feature parity):
- *   copilot-lens                  One-shot report (console + HTML)
- *   copilot-lens gain             Usage summary
+ *   copilot-lens                  One-shot summary (console only; --full for details)
+ *   copilot-lens gain             Daily request history
  *   copilot-lens gain --history   Daily history trend
  *   copilot-lens discover         Most expensive patterns
  *   copilot-lens watch            Live terminal dashboard
@@ -60,13 +59,19 @@ import java.util.Optional;
  *   --ide=vscode|idea|auto   IDE selection (default: auto)
  *   --log=<path>             Manual log file
  *   --period=daily|weekly|monthly   Trend grouping (default: daily)
- *   --days=N                 How many recent buckets to show (default: 30)
+ *   --days=N                 Summary window (default: 7) / trend buckets (default: 30)
+ *   --full                   Detailed report after the summary
  *   --no-ansi                Disable color
  *   --help                   Help
  */
 public class Main {
 
     public static void main(String[] args) {
+        // The JVM default is the ANSI code page on Windows (cp1254), which garbles
+        // box characters and non-ASCII prompt titles.
+        System.setOut(new java.io.PrintStream(new java.io.BufferedOutputStream(
+                new java.io.FileOutputStream(java.io.FileDescriptor.out)), true,
+                java.nio.charset.StandardCharsets.UTF_8));
         try {
             Args params = Args.parse(args);
 
@@ -104,99 +109,153 @@ public class Main {
     }
 
     static void runReport(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        IncrementalState state = new IncrementalState();
-
-        List<CopilotRequest> requests = parseWithCache(state, log, parser, params);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
         Report report = new StatsAggregator().aggregate(requests);
         CliReporter cli = new CliReporter(!params.noAnsi);
 
         if (params.history || params.command == Args.Command.GAIN) {
             cli.printHistory(report);
-        } else {
-            cli.print(report);
+            return;
+        }
+
+        EffectivenessScorer.Score score = score(requests);
+        DashboardReporter dashboard = new DashboardReporter(!params.noAnsi);
+        int days = params.daysSet ? Math.max(1, Math.min(90, params.days)) : 7;
+        dashboard.print(DashboardReporter.summarize(requests, LocalDate.now(), days), score);
+        if (params.full) {
+            cli.printDetails(report);
         }
 
         // Only write HTML when 'report' command is explicitly used.
         // Default run is console-only — avoids Windows auto-opening the file.
         if (params.command == Args.Command.REPORT) {
             Path htmlOut = Paths.get("copilot-lens-report.html");
-            new HtmlReporter().write(report, htmlOut);
+            new HtmlReporter().write(report, score, days, htmlOut);
             System.out.println("HTML report: " + htmlOut.toAbsolutePath());
         }
+    }
 
-        // P1.2: append the Effectiveness Score section (categories + tips).
+    private static EffectivenessScorer.Score score(List<CopilotRequest> requests) {
         List<String> configuredMcps;
         try { configuredMcps = new McpScanner().configuredNames(); }
         catch (NoClassDefFoundError | Exception e) { configuredMcps = List.of(); }
-        EffectivenessScorer.Score score = new EffectivenessScorer().score(requests, configuredMcps);
-        cli.printScore(score);
+        return new EffectivenessScorer().score(requests, configuredMcps);
     }
 
     /**
-     * Incremental parse: onceki cache + dosyanin yeni byte'lari.
-     * Ilk calistirma tam parse, sonrakiler delta.
+     * Everything the reporting commands work on: IDE logs, VSCode chat
+     * sessions, Copilot CLI sessions and allx logs, in time order. {@code --log}
+     * reads only that file.
      */
-    static List<CopilotRequest> parseWithCache(IncrementalState state, Path log,
-                                                LogParser parser, Args params) throws Exception {
+    static List<CopilotRequest> loadRequests(Args params) throws Exception {
         CopilotLensConfig cfg = CopilotLensConfig.load();
-        boolean useCache = cfg.getBool("cache.enabled");
-
-        if (!useCache || params.logFile != null) {
-            // Manuel log veya cache kapali: full parse
-            return parser.parse(log);
+        CopilotCliParser cliParser = new CopilotCliParser();
+        List<CopilotRequest> cli = new ArrayList<>();
+        if (params.logFile == null && cfg.getBool("cli.enabled")
+                && (params.ide == Args.Ide.IDE_AUTO || params.ide == Args.Ide.IDE_CLI)) {
+            cli = cliParser.parseAll(cfg.getPath("cli.sessions"));
+        }
+        if (params.logFile == null && cfg.getBool("allx.enabled")
+                && (params.ide == Args.Ide.IDE_AUTO || params.ide == Args.Ide.IDE_CLI)) {
+            cli.addAll(new AllxParser().parse(cfg.getPath("allx.home")));
         }
 
-        long currentSize = Files.size(log);
-        // Use normalized path for state lookup
-        String normalizedPath = log.toString().replace('\\', '/');
-        long offset = state.getReadOffset(normalizedPath, currentSize);
-
-        if (offset == currentSize) {
-            // Yeni veri yok, cache dondur
-            List<CopilotRequest> cached = state.getAllCached();
-            System.err.println("[cache] Using cached data (" + cached.size() +
-                    " requests, no new data since last run)");
-            return cached;
-        }
-
-        List<CopilotRequest> newRequests;
-        if (offset == 0) {
-            // First scan or rotated
-            newRequests = parser.parse(log);
-            System.err.println("[parse] Full scan: " + newRequests.size() + " requests");
-        } else {
-            // Incremental: read only new bytes
-            Path tempSlice = Files.createTempFile("copilot-lens-delta-", ".log");
-            try (var channel = java.nio.channels.FileChannel.open(log, java.nio.file.StandardOpenOption.READ)) {
-                channel.position(offset);
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate((int) (currentSize - offset));
-                channel.read(buf);
-                Files.writeString(tempSlice, new String(buf.array()));
+        List<CopilotRequest> all = new ArrayList<>();
+        if (params.ide != Args.Ide.IDE_CLI) {
+            List<LogFile> logs = List.of();
+            try {
+                logs = resolveLogs(params);
+            } catch (RuntimeException e) {
+                if (cli.isEmpty()) throw e;
             }
-            newRequests = parser.parse(tempSlice);
-            Files.deleteIfExists(tempSlice);
-            System.err.println("[parse] Delta scan: " + newRequests.size() +
-                    " new requests (offset " + offset + " -> " + currentSize + ")");
+            LogCache cache = params.logFile == null && cfg.getBool("cache.enabled")
+                    ? new LogCache(cfg.getCacheFile()) : null;
+            for (LogFile log : logs) {
+                try {
+                    LogParser parser = createParser(log.ide());
+                    all.addAll(cache == null ? parser.parse(log.path()) : cache.parse(log.path(), parser));
+                } catch (java.io.IOException e) {
+                    if (params.logFile != null) throw e;
+                    System.err.println("[log] skipped " + log.path() + ": " + e.getMessage());
+                }
+            }
+            removeLoggedCliCalls(all, cliParser.customCalls());
+            if (params.logFile == null
+                    && (params.ide == Args.Ide.IDE_AUTO || params.ide == Args.Ide.IDE_VSCODE)) {
+                List<CopilotRequest> chat = loadChatSessions(cfg, cache);
+                removeLoggedChatCalls(all, chat);
+                all.addAll(chat);
+            }
+            if (cache != null) cache.save();
         }
+        all.addAll(cli);
+        all.sort(java.util.Comparator.comparing(CopilotRequest::timestamp));
+        return all;
+    }
 
-        state.addRequests(newRequests);
+    record LogFile(Path path, Args.Ide ide) {}
 
-        // Record state (with normalized path)
-        BasicFileAttributes attrs = Files.readAttributes(log, BasicFileAttributes.class);
-        state.recordParsed(normalizedPath, currentSize, attrs.lastModifiedTime().toMillis(),
-                state.getAllCached().size());
+    /**
+     * VSCode writes a wrapper log line for every custom-endpoint model call the
+     * agent host makes; those calls are already counted by the CLI records.
+     * Drops one matching log entry per call.
+     */
+    static void removeLoggedCliCalls(List<CopilotRequest> logged,
+                                     List<CopilotCliParser.CustomCall> calls) {
+        removeMatching(logged, calls, r -> "copilotLanguageModelWrapper".equals(r.provider()), 5);
+    }
 
-        return state.getAllCached();
+    /**
+     * The VSCode log has one line per LLM call, without tokens. Calls that are
+     * also a chat session round are counted from the session file.
+     */
+    static void removeLoggedChatCalls(List<CopilotRequest> logged, List<CopilotRequest> chat) {
+        List<CopilotCliParser.CustomCall> calls = chat.stream()
+                .filter(r -> r.model() != null)
+                .sorted(java.util.Comparator.comparing(CopilotRequest::timestamp))
+                .map(r -> new CopilotCliParser.CustomCall(r.timestamp(), r.model()))
+                .toList();
+        // The log line is written when the response ends, after the round starts.
+        removeMatching(logged, calls, r -> r.ide() == CopilotRequest.Ide.VSCODE, 15);
+    }
+
+    /** Drops at most one eligible log entry of the same model per call. */
+    private static void removeMatching(List<CopilotRequest> logged,
+                                       List<CopilotCliParser.CustomCall> calls,
+                                       java.util.function.Predicate<CopilotRequest> eligible,
+                                       int secondsAfter) {
+        if (calls.isEmpty()) return;
+        java.util.Map<String, java.util.TreeMap<java.time.LocalDateTime,
+                java.util.ArrayDeque<CopilotRequest>>> byModel = new java.util.HashMap<>();
+        for (CopilotRequest r : logged) {
+            if (r.model() == null || !eligible.test(r)) continue;
+            byModel.computeIfAbsent(r.model(), k -> new java.util.TreeMap<>())
+                    .computeIfAbsent(r.timestamp(), k -> new java.util.ArrayDeque<>())
+                    .add(r);
+        }
+        java.util.Set<CopilotRequest> duplicates =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (CopilotCliParser.CustomCall call : calls) {
+            var times = byModel.get(call.model());
+            if (times == null) continue;
+            var t = call.timestamp().withNano(0);
+            var near = times.ceilingEntry(t.minusSeconds(5));
+            if (near == null || near.getKey().isAfter(t.plusSeconds(secondsAfter))) continue;
+            duplicates.add(near.getValue().poll());
+            if (near.getValue().isEmpty()) times.remove(near.getKey());
+        }
+        logged.removeIf(duplicates::contains);
     }
 
     static void runWatch(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        new LogWatcher(log, parser, new CliReporter(!params.noAnsi)).watch();
+        if (params.ide == Args.Ide.IDE_CLI) {
+            throw new IllegalArgumentException("watch follows IDE log files; it does not support --ide=cli");
+        }
+        LogFile log = resolveLogs(params).stream()
+                .max(java.util.Comparator.comparingLong(l -> l.path().toFile().lastModified()))
+                .orElseThrow();
+        new LogWatcher(log.path(), createParser(log.ide()), new CliReporter(!params.noAnsi)).watch();
     }
 
     static void runInit(Args params) throws Exception {
@@ -302,10 +361,7 @@ public class Main {
     }
 
     static void runDiscover(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parser.parse(log);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
         Discoverer d = new Discoverer();
         List<Finding> findings = d.analyze(requests);
@@ -337,18 +393,7 @@ public class Main {
      * runReport, but stops at printScore so the full report doesn't repeat.
      */
     static void runScore(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parseWithCache(
-                new IncrementalState(), log, parser, params);
-        requests = enrichWithChatSessions(requests);
-
-        List<String> configuredMcps;
-        try { configuredMcps = new McpScanner().configuredNames(); }
-        catch (NoClassDefFoundError | Exception e) { configuredMcps = List.of(); }
-        EffectivenessScorer.Score score =
-                new EffectivenessScorer().score(requests, configuredMcps);
-        new CliReporter(!params.noAnsi).printScore(score);
+        new CliReporter(!params.noAnsi).printScore(score(loadRequests(params)));
     }
 
     /**
@@ -356,17 +401,9 @@ public class Main {
      * across all chat-session turns in this parse.
      */
     static void runMcp(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parseWithCache(
-                new IncrementalState(), log, parser, params);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
-        java.util.Map<String, Integer> invoked = new java.util.TreeMap<>();
-        for (CopilotRequest r : requests) {
-            if (r.toolsUsed() == null) continue;
-            for (String t : r.toolsUsed()) invoked.merge(t, 1, Integer::sum);
-        }
+        java.util.Map<String, Integer> invoked = McpScanner.invocations(requests);
 
         List<McpScanner.McpServer> servers = new McpScanner().scanAll();
         System.out.println("Configured MCP servers");
@@ -375,35 +412,19 @@ public class Main {
             System.out.println("  (none configured)");
             System.out.println();
             System.out.println("Add MCP server entries to one of:");
+            System.out.println("  ~/.copilot/mcp-config.json");
             System.out.println("  ~/.vscode/mcp.json");
             System.out.println("  %APPDATA%\\Code\\User\\mcp.json");
+            System.out.println("  ~/.allx/config.json");
             System.out.println("  <project>/.vscode/mcp.json");
             return;
         }
         for (McpScanner.McpServer s : servers) {
-            int count = mcpInvokeCount(s.name(), invoked);
+            int count = invoked.getOrDefault(McpScanner.key(s.name()), 0);
             String suffix = count == 0 ? "(unused)" : "invoked " + count + "x";
             String src = s.sourceFile() != null ? s.sourceFile().getFileName().toString() : "?";
             System.out.printf("  %-20s %-30s %s%n", s.name(), src, suffix);
         }
-    }
-
-    /**
-     * Fuzzy match an MCP config name against a set of used tool names.
-     * Case-insensitive, strip {@code -_ } so {@code bitbucket-server}
-     * matches {@code bitbucketserver} or vice versa.
-     */
-    private static int mcpInvokeCount(String cfg, java.util.Map<String, Integer> used) {
-        String cfgKey = cfg.toLowerCase(java.util.Locale.ROOT).replaceAll("[-_\\s]", "");
-        int total = 0;
-        for (var e : used.entrySet()) {
-            String uKey = e.getKey().toLowerCase(java.util.Locale.ROOT)
-                    .replaceAll("[-_\\s]", "");
-            if (uKey.contains(cfgKey) || cfgKey.contains(uKey)) {
-                total += e.getValue();
-            }
-        }
-        return total;
     }
 
     /**
@@ -416,11 +437,7 @@ public class Main {
             System.exit(1);
         }
 
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parseWithCache(
-                new IncrementalState(), log, parser, params);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
         List<io.copilotlens.analyzer.SearchIndex.SearchHit> hits =
                 new io.copilotlens.analyzer.SearchIndex().search(requests, params.query, params.limit);
@@ -454,6 +471,7 @@ public class Main {
             case INTELLIJ -> "IDEA";
             case CURSOR   -> "Cursor";
             case WINDSURF -> "Wndsrf";
+            case CLI      -> "CLI";
         };
     }
 
@@ -484,11 +502,7 @@ public class Main {
      * {@code trend} but uses estimated cost instead of token totals.
      */
     static void runCost(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parseWithCache(
-                new IncrementalState(), log, parser, params);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
         io.copilotlens.analyzer.CostEstimator estimator =
                 new io.copilotlens.analyzer.CostEstimator();
@@ -505,6 +519,14 @@ public class Main {
             printCostTable("monthly", estimator.aggregateMonthly(costs));
         } else {
             printCostTable("daily", estimator.aggregateDaily(costs));
+        }
+        java.util.Map<String, Long> unpriced = estimator.unpriced(requests);
+        if (!unpriced.isEmpty()) {
+            System.out.println();
+            System.out.println("Counted as $0 (no price; local models like allianz-coder have none).");
+            System.out.println("Set cost.input.<model> and cost.output.<model> to price them:");
+            unpriced.forEach((model, tokens) -> System.out.printf("  %-30s %s tokens%n",
+                    model, DashboardReporter.compact(tokens)));
         }
     }
 
@@ -524,10 +546,7 @@ public class Main {
     }
 
     static void runExport(Args params) throws Exception {
-        Path log = resolveLog(params);
-        LogParser parser = createParser(log, params);
-        List<CopilotRequest> requests = parser.parse(log);
-        requests = enrichWithChatSessions(requests);
+        List<CopilotRequest> requests = loadRequests(params);
 
         String format = params.format != null ? params.format : "json";
         switch (format) {
@@ -558,30 +577,13 @@ public class Main {
     }
 
     /**
-     * Persist a Snapshot for today derived from the cache.
+     * Persist a Snapshot for today derived from the loaded requests.
      * The Report aggregates ALL cached requests; we filter by date so each
      * daily snapshot is self-contained and additive across runs.
      */
     static void runSnapshot(Args params) throws Exception {
-        IncrementalState state = new IncrementalState();
-        // Force a cache-only read; we only need what was already parsed.
-        Path log = params.logFile != null ? params.logFile : resolveLog(params);
-        LogParser parser = createParser(log, params);
-
-        List<CopilotRequest> cached = state.getAllCached();
-        if (cached.isEmpty()) {
-            // No cache: parse once so we have something to snapshot.
-            cached = parser.parse(log);
-            state.addRequests(cached);
-            long size = Files.size(log);
-            String normalized = log.toString().replace('\\', '/');
-            BasicFileAttributes attrs = Files.readAttributes(log, BasicFileAttributes.class);
-            state.recordParsed(normalized, size,
-                    attrs.lastModifiedTime().toMillis(), cached.size());
-        }
-
         LocalDate today = LocalDate.now();
-        Snapshot s = Snapshot.forDate(today, cached);
+        Snapshot s = Snapshot.forDate(today, loadRequests(params));
 
         SnapshotStore store = new SnapshotStore();
         store.save(s);
@@ -608,140 +610,62 @@ public class Main {
         cli.printTrend(points, period, all.size());
     }
 
-    static Path resolveLog(Args params) {
-        if (params.logFile != null) return params.logFile;
+    /** {@code --log}, or every log file of the selected IDE (all IDEs for auto). */
+    static List<LogFile> resolveLogs(Args params) {
+        if (params.logFile != null) return List.of(new LogFile(params.logFile, params.ide));
 
         IdeDetector detector = new IdeDetector();
-        Optional<Path> detected;
-
-        switch (params.ide) {
-            case IDE_VSCODE -> detected = detector.findVsCodeLog();
-            case IDE_INTELLIJ -> detected = detector.findIntelliJLog();
-            case IDE_CURSOR -> detected = detector.findCursorLog();
-            case IDE_WINDSURF -> detected = detector.findWindsurfLog();
-            default -> detected = detector.findAnyLog();
+        List<LogFile> logs = new ArrayList<>();
+        for (var source : List.of(
+                java.util.Map.entry(Args.Ide.IDE_INTELLIJ, "log.idea"),
+                java.util.Map.entry(Args.Ide.IDE_VSCODE, "log.vscode"),
+                java.util.Map.entry(Args.Ide.IDE_CURSOR, "log.cursor"),
+                java.util.Map.entry(Args.Ide.IDE_WINDSURF, "log.windsurf"))) {
+            if (params.ide != Args.Ide.IDE_AUTO && params.ide != source.getKey()) continue;
+            for (Path path : detector.findLogs(source.getValue())) {
+                logs.add(new LogFile(path, source.getKey()));
+            }
         }
 
-        return detected.orElseThrow(() -> {
+        if (logs.isEmpty()) {
             String msg = "Log file not found.\n";
             msg += "  Pass --log=<path> manually, then enable verbose log\n";
             msg += "  for the IDE you use. See docs/LOG_ACTIVATION.md for\n";
             msg += "  VSCode, IntelliJ, Windsurf, and Cursor setup steps.";
-            return new RuntimeException(msg);
-        });
+            throw new RuntimeException(msg);
+        }
+        return logs;
     }
 
     /**
-     * P0 step 9: VSCode chat-session reader integration. Walks
-     * {@code %APPDATA%\Code\User\workspaceStorage\*\state.vscdb} to find
-     * the chat session index, then parses each {@code chatSessions\<id>.{json,jsonl}}
-     * file into one {@link CopilotRequest} per turn. Appended to the input
-     * list and returned.
-     *
-     * <p>Gated by {@code chatsession.enabled=true} in config. Default OFF
-     * so existing runs are unchanged. Returns the input list unchanged
-     * when disabled or when no VSCode install is present.
-     *
-     * <p>All errors are swallowed: missing VSCode, corrupt SQLite, oversized
-     * session files, malformed JSON, or missing gson/sqlite-jdbc on classpath
-     * all result in a quiet skip. The flag is opt-in; we never break a run.
+     * One record per LLM call of every VSCode chat session, which is where
+     * VSCode keeps the token counts. Gated by {@code chatsession.enabled}.
      */
-    static List<CopilotRequest> enrichWithChatSessions(List<CopilotRequest> existing) {
-        CopilotLensConfig cfg = CopilotLensConfig.load();
-        if (!cfg.getBool("chatsession.enabled")) return existing;
+    static List<CopilotRequest> loadChatSessions(CopilotLensConfig cfg, LogCache cache) {
         String appdata = System.getenv("APPDATA");
-        if (appdata == null || appdata.isEmpty()) {
-            // Non-Windows hosts (macOS, Linux) don't set %APPDATA%.
-            // Don't silently swallow: tell the user the feature ran but
-            // found no session data, so they know to set it on Windows.
-            DebugLog.warn("chatsession.enabled=true but APPDATA is unset "
-                    + "(non-Windows host). Session data unavailable. "
-                    + "Run on Windows or set APPDATA to your VSCode User dir.");
-            return existing;
+        if (!cfg.getBool("chatsession.enabled") || appdata == null || appdata.isEmpty()) {
+            return new ArrayList<>();
         }
-        Path userRoot = Paths.get(appdata, "Code", "User");
-        if (!Files.isDirectory(userRoot)) return existing;
-
         long maxBytes;
         try { maxBytes = Long.parseLong(cfg.get("chatsession.maxBytes")); }
-        catch (NumberFormatException e) { maxBytes = 200_000_000L; }
+        catch (NumberFormatException e) { maxBytes = 209_715_200L; }
 
-        VsCodeSessionDb db = new VsCodeSessionDb();
-        VsCodeSessionJson jsonParser = new VsCodeSessionJson(maxBytes);
-        VsCodeSessionJsonl jsonlParser = new VsCodeSessionJsonl(maxBytes);
-
-        List<CopilotRequest> added = new ArrayList<>();
-        List<VsCodeSessionDb.WorkspaceSessions> workspaces;
-        try { workspaces = db.loadAll(userRoot); }
-        catch (NoClassDefFoundError | Exception e) {
-            // sqlite-jdbc or gson missing — silently skip
-            return existing;
-        }
-
-        int sessionsParsed = 0, sessionsSkipped = 0;
-        for (var ws : workspaces) {
-            Path chatSessionsDir = ws.stateDb().getParent().resolve("chatSessions");
-            if (!Files.isDirectory(chatSessionsDir)) continue;
-            for (var entry : ws.sessions()) {
-                if (entry.isEmpty()) continue;
-                String sessionId = entry.sessionId();
-                Path jsonFile = chatSessionsDir.resolve(sessionId + ".json");
-                Path jsonlFile = chatSessionsDir.resolve(sessionId + ".jsonl");
-                Path sessionFile = Files.exists(jsonFile) ? jsonFile
-                        : (Files.exists(jsonlFile) ? jsonlFile : null);
-                if (sessionFile == null) {
-                    sessionsSkipped++;
-                    continue;
-                }
-                List<? extends Object> turns;
-                try {
-                    if (sessionFile.toString().endsWith(".json")) {
-                        turns = jsonParser.parse(sessionFile, entry.title(), ws.workspaceHash());
-                    } else {
-                        turns = jsonlParser.parse(sessionFile, entry.title(), ws.workspaceHash());
-                    }
-                } catch (Exception e) {
-                    sessionsSkipped++;
-                    continue;
-                }
-                if (turns == null) {
-                    sessionsSkipped++;
-                    continue;
-                }
-                for (Object o : turns) {
-                    if (o instanceof VsCodeSessionJson.SessionTurn jt) {
-                        added.add(CopilotRequest.ofSession(
-                                jt.timestamp(), CopilotRequest.Ide.VSCODE,
-                                jt.sessionId(), jt.agentId(),
-                                jt.promptText(), jt.responseText(),
-                                jt.toolNames(), jt.title(),
-                                ws.workspaceHash()));
-                    } else if (o instanceof VsCodeSessionJsonl.SessionTurn lt) {
-                        added.add(CopilotRequest.ofSession(
-                                lt.timestamp(), CopilotRequest.Ide.VSCODE,
-                                lt.sessionId(), lt.agentId(),
-                                lt.promptText(), lt.responseText(),
-                                lt.toolNames(), lt.title(),
-                                ws.workspaceHash()));
-                    }
-                }
-                sessionsParsed++;
+        VsCodeChatParser parser = new VsCodeChatParser(maxBytes);
+        // A session copied to another workspace must only count once.
+        java.util.Set<CopilotRequest> requests = new java.util.LinkedHashSet<>();
+        for (Path file : VsCodeChatParser.findSessions(Paths.get(appdata, "Code", "User"))) {
+            try {
+                requests.addAll(cache == null ? parser.parse(file) : cache.parse(file, parser));
+            } catch (Exception e) {
+                System.err.println("[chat] skipped " + file + ": " + e.getMessage());
             }
         }
-        if (sessionsParsed > 0 || sessionsSkipped > 0) {
-            System.err.println("[chatsession] parsed " + sessionsParsed +
-                    " sessions, skipped " + sessionsSkipped);
-        }
-
-        List<CopilotRequest> merged = new ArrayList<>(existing.size() + added.size());
-        merged.addAll(existing);
-        merged.addAll(added);
-        return merged;
+        return new ArrayList<>(requests);
     }
 
-    static LogParser createParser(Path log, Args params) {
+    static LogParser createParser(Args.Ide ide) {
         TokenCounter counter = new TokenCounter();
-        return switch (params.ide) {
+        return switch (ide) {
             case IDE_INTELLIJ -> new IntelliJParser(counter);
             case IDE_CURSOR -> new VsCodeForkParser(counter, CopilotRequest.Ide.CURSOR);
             case IDE_WINDSURF -> new VsCodeForkParser(counter, CopilotRequest.Ide.WINDSURF);
@@ -757,8 +681,8 @@ public class Main {
               copilot-lens [command] [options]
 
             Commands:
-              (none)           One-shot report (console + HTML)
-              gain             Usage summary
+              (none)           Summary: totals, last 7 days, models, score breakdown
+              gain             Daily request history
               gain --history   Daily history trend
               discover         Find most expensive usage patterns
               watch            Live monitoring (RTK 'watch' style)
@@ -775,10 +699,12 @@ public class Main {
               export sft       OpenAI chat-format JSONL (Windows only)
 
             Options:
-              --ide=vscode|idea|cursor|windsurf|auto   IDE selection (default: auto)
+              --ide=vscode|idea|cursor|windsurf|cli|auto   IDE selection (default: auto)
               --log=<path>             Manual log file
               --period=daily|weekly|monthly   Trend grouping (default: daily)
-              --days=N                 How many recent buckets to show (default: 30)
+              --days=N                 Summary window (default: 7) / trend buckets (default: 30)
+              --full                   Detailed report: CLI cache/premium, trend, latency,
+                                       top requests, hours
               --limit=N                Max search hits (default: 20)
               --out=<path>             Output file (export sft)
               --no-ansi                Disable colored terminal output
@@ -786,6 +712,8 @@ public class Main {
 
             Examples:
               copilot-lens
+              copilot-lens --days=30
+              copilot-lens --full
               copilot-lens watch --ide=idea
               copilot-lens --ide=cursor
               copilot-lens --ide=windsurf
